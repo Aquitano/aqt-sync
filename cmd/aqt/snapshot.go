@@ -24,6 +24,7 @@ import (
 	"github.com/aquitano/aqt-sync/internal/cliutil"
 	"github.com/aquitano/aqt-sync/internal/crypto"
 	"github.com/aquitano/aqt-sync/internal/folderstate"
+	"github.com/aquitano/aqt-sync/internal/fsatomic"
 	"github.com/aquitano/aqt-sync/internal/identity"
 	"github.com/aquitano/aqt-sync/internal/syncengine"
 )
@@ -784,6 +785,13 @@ func (d *writableDirs) restore() error {
 	}
 	if len(errs) > 0 || d.journal == "" {
 		return errors.Join(errs...)
+	}
+	// A chmod is not durable by itself, and the journal is the only record of the old
+	// mode, so the restored modes have to reach the disk before it goes.
+	for path := range d.modes {
+		if err := fsatomic.SyncDir(path); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
 	}
 	return clearMarker(d.journal, unlockedDirsFile)
 }
