@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -73,7 +74,7 @@ func (app *application) runStatus(dir string, opts statusOptions) error {
 			"changes": nonNilChanges(ch.changes),
 		}
 		if !opts.offline {
-			if rep := app.collectIncoming(root, base); rep != nil {
+			if rep := app.collectIncoming(root, base, local.Ignored); rep != nil {
 				out["incoming"] = rep
 			}
 		}
@@ -89,7 +90,7 @@ func (app *application) runStatus(dir string, opts statusOptions) error {
 	if opts.offline {
 		return nil
 	}
-	rep := app.collectIncoming(root, base)
+	rep := app.collectIncoming(root, base, local.Ignored)
 	printIncomingReport(rep)
 	// Only once the server has answered: when it cannot, collectIncoming has said so,
 	// and a second request would only make status wait out the same failure again.
@@ -131,7 +132,7 @@ type incomingReport struct {
 // file count needs the folder key, so it is computed only when an unlocked session
 // is already cached — status never prompts for a passphrase; otherwise the coarser
 // version delta is reported.
-func (app *application) collectIncoming(root string, base syncengine.Manifest) *incomingReport {
+func (app *application) collectIncoming(root string, base syncengine.Manifest, ignored map[string]bool) *incomingReport {
 	prof := app.loadProfileOptional()
 	if prof == nil {
 		return nil // never logged in: no server to compare against
@@ -165,7 +166,7 @@ func (app *application) collectIncoming(root string, base syncengine.Manifest) *
 	{
 		if mk, ok := identity.LoadSession(prof.Name); ok {
 			defer mk.Wipe()
-			if inc, ierr := incomingFiles(cl, res, base, mk); ierr == nil {
+			if inc, ierr := incomingFiles(cl, res, base, ignored, mk); ierr == nil {
 				state := "ahead"
 				if inc.total() == 0 {
 					state = "up-to-date"
@@ -209,13 +210,20 @@ func printIncomingReport(rep *incomingReport) {
 // incomingFiles decrypts the remote manifest and diffs it against the last-synced
 // base, yielding the files this machine would pull. It reuses the base tree's node
 // ciphertexts so an unchanged remote subtree costs no fetch, exactly like a sync's
-// remote read.
-func incomingFiles(cl *client.Client, res api.GetResourceResponse, base syncengine.Manifest, mk crypto.MasterKey) (changeSet, error) {
+// remote read. The paths this device ignores (local.Ignored) are left out of both
+// sides: a sync never pulls them, and their base entries are deliberately stale.
+func incomingFiles(cl *client.Client, res api.GetResourceResponse, base syncengine.Manifest, ignored map[string]bool, mk crypto.MasterKey) (changeSet, error) {
 	remote, err := remoteManifest(cl, res, mk, base)
 	if err != nil {
 		return changeSet{}, err
 	}
-	return newChangeSet(syncengine.Diff(base, remote)), nil
+	return newChangeSet(syncengine.Diff(withoutPaths(base, ignored), withoutPaths(remote, ignored))), nil
+}
+
+func withoutPaths(m syncengine.Manifest, paths map[string]bool) syncengine.Manifest {
+	m.Entries = slices.DeleteFunc(slices.Clone(m.Entries), func(e syncengine.Entry) bool { return paths[e.Path] })
+	m.Dirs = slices.DeleteFunc(slices.Clone(m.Dirs), func(d syncengine.DirEntry) bool { return paths[d.Path] })
+	return m
 }
 
 // readRemoteManifest reconstructs the remote folder manifest, reusing the base tree's
