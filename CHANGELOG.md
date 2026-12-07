@@ -165,6 +165,12 @@ All notable changes to this project are documented in this file.
   device could tell registered emails apart, on invite-only servers too. Every
   lookup now derives them.
 
+- **Suspending an account now stops its public links.** `aqt-server admin accounts
+  disable` locked out the account's devices, but its public links kept serving
+  downloads and share pages to anyone who held them. While the account is suspended,
+  its links answer `404` like a missing link without spending a `--burn` or
+  `--max-reads` read, and `enable` brings them back unchanged.
+
 ### Changed
 
 - **`aqt shares` names senders you have not pinned.** `GET /v1/shares` now carries

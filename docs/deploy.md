@@ -391,6 +391,13 @@ code `account_disabled` — deliberately not `401`, which would send the user in
 re-login loop that cannot succeed. Nothing is deleted and no key is destroyed, so
 `enable` restores access with the account's existing device tokens.
 
+The account's public links stop while it is suspended. Every route a link holder
+reaches answers `404`, and the share page shows its not-found view, exactly as for a
+link that never existed. A read refused this way spends none of a `--max-reads` or
+`--burn` link's reads, so `enable` brings each link back as it was. Grants to other
+accounts are not suspended: a grantee can still read what the account shared with
+them.
+
 A running server reads the flag on every authenticated request, so the suspension
 applies from the next request even though `admin` is a separate process. Attaching
 a device and recovery-key resets read the flag too, so they are refused at once.
