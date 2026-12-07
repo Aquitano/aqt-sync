@@ -791,6 +791,7 @@ func (d *writableDirs) keep(path string) {
 
 func (d *writableDirs) restore() error {
 	var errs []error
+	var restored []string
 	for i := len(d.order) - 1; i >= 0; i-- {
 		path := d.order[i]
 		mode, ok := d.modes[path]
@@ -800,7 +801,10 @@ func (d *writableDirs) restore() error {
 		if fi, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) || err == nil && !fi.IsDir() {
 			continue
 		}
-		if err := os.Chmod(path, mode); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		switch err := os.Chmod(path, mode); {
+		case err == nil:
+			restored = append(restored, path)
+		case !errors.Is(err, fs.ErrNotExist):
 			errs = append(errs, fmt.Errorf("restore directory permissions for %s: %w", path, err))
 		}
 	}
@@ -809,7 +813,7 @@ func (d *writableDirs) restore() error {
 	}
 	// A chmod is not durable by itself, and the journal is the only record of the old
 	// mode, so the restored modes have to reach the disk before it goes.
-	for path := range d.modes {
+	for _, path := range restored {
 		if err := fsatomic.SyncDir(path); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
 			return err
 		}
