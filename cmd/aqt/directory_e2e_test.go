@@ -298,6 +298,44 @@ func TestSyncPullIntoDirStayingReadOnly(t *testing.T) {
 	assertDirMode(t, replica, "d", 0o555)
 }
 
+// A conflict inside a read-only directory keeps the remote side as a copy beside the
+// file, though the copy is a new entry the directory's mode denies.
+func TestSyncConflictCopyIntoReadOnlyDir(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := readOnlyDirReplicas(t, h)
+
+	writeTree(t, origin, "d/f", "origin")
+	h.sync(origin)
+	writeTree(t, replica, "d/f", "replica")
+	h.syncOpts(replica, syncOptions{conflicts: "copy"})
+	copies := globConflicts(t, replica)
+	if len(copies) != 1 || readTree(t, replica, copies[0]) != "origin" {
+		t.Fatalf("conflict copies = %v, want one holding the remote file", copies)
+	}
+	assertDirMode(t, replica, "d", 0o555)
+}
+
+// A clean text merge inside a read-only directory lands, though the merged file
+// replaces the old one through a new entry the directory's mode denies.
+func TestSyncMergeIntoReadOnlyDir(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := readOnlyDirReplicas(t, h)
+	writeTree(t, origin, "d/f", "one\ntwo\nthree\nfour\n")
+	h.sync(origin)
+	h.sync(replica)
+
+	writeTree(t, origin, "d/f", "ONE\ntwo\nthree\nfour\n")
+	h.sync(origin)
+	writeTree(t, replica, "d/f", "one\ntwo\nthree\nFOUR\n")
+	h.syncOpts(replica, syncOptions{conflicts: "merge"})
+	if got, want := readTree(t, replica, "d/f"), "ONE\ntwo\nthree\nFOUR\n"; got != want {
+		t.Fatalf("merged d/f = %q, want %q", got, want)
+	}
+	assertDirMode(t, replica, "d", 0o555)
+}
+
 // A pull killed while it holds a read-only directory writable must not have the next
 // sync push that temporary mode to every device: the directory gets its mode back.
 func TestSyncAfterKilledPullRestoresDirMode(t *testing.T) {
