@@ -3,12 +3,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -291,6 +296,64 @@ func TestSyncPullIntoDirStayingReadOnly(t *testing.T) {
 	}
 	assertAbsent(t, replica, "d/g")
 	assertDirMode(t, replica, "d", 0o555)
+}
+
+// A pull killed while it holds a read-only directory writable must not have the next
+// sync push that temporary mode to every device: the directory gets its mode back.
+func TestSyncAfterKilledPullRestoresDirMode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the aqt binary and kills it mid-sync")
+	}
+	exe, err := sharedAqtBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &application{ctx: context.Background()}
+	var unlockedDir string
+	var armed atomic.Bool
+	stalled := make(chan struct{})
+	var stallOnce sync.Once
+	h := app.newE2EWithProxy(t, func(w http.ResponseWriter, r *http.Request, pass http.HandlerFunc) {
+		if armed.Load() && strings.HasPrefix(r.URL.Path, "/v1/packs/") {
+			if fi, err := os.Stat(unlockedDir); err == nil && fi.Mode().Perm()&0o200 != 0 {
+				stallOnce.Do(func() { close(stalled) })
+				<-r.Context().Done()
+				return
+			}
+		}
+		pass(w, r)
+	})
+	origin, replica := readOnlyDirReplicas(t, h)
+	chmodTree(t, origin, "d", 0o755)
+	if err := os.WriteFile(filepath.Join(origin, "d", "new"), randomBytes(t, 64<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chmodTree(t, origin, "d", 0o555)
+	h.sync(origin)
+
+	unlockedDir = filepath.Join(replica, "d")
+	armed.Store(true)
+	var out bytes.Buffer
+	cmd := exec.Command(exe, "sync", replica)
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case <-stalled:
+		_ = cmd.Process.Kill()
+		<-exited
+	case err := <-exited:
+		t.Fatalf("sync finished before it could be killed (%v):\n%s", err, out.String())
+	}
+	armed.Store(false)
+
+	h.sync(replica)
+	assertDirMode(t, replica, "d", 0o555)
+	h.sync(origin)
+	assertDirMode(t, origin, "d", 0o555)
 }
 
 // A symlink the pull replaces with a directory must not let the unlock reach the
