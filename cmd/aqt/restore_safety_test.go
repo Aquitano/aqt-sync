@@ -86,6 +86,37 @@ func TestInPlaceRestoreKeepsUntrackedFiles(t *testing.T) {
 	}
 }
 
+// The journal a killed pull leaves describes the tree an in-place restore replaces, so
+// it must not revert the restored tree's directories after the swap.
+func TestInPlaceRestoreAfterKilledPullKeepsSnapshotDirMode(t *testing.T) {
+	if !supportsPOSIXPermissions {
+		t.Skip("POSIX directory write permissions are not enforced on Windows")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("running as root; permission bits do not apply")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	src := filepath.Join(t.TempDir(), "work")
+	if err := os.MkdirAll(src, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h.init(src)
+	writeTree(t, src, "a/d/f", "f")
+	h.sync(src)
+	runCmd(t, app.checkpointCmd(), "pin", src)
+	chmodTree(t, src, "a/d", 0o555)
+	t.Cleanup(func() { _ = os.Chmod(filepath.Join(src, "a", "d"), 0o755) })
+	h.sync(src)
+	killed := &writableDirs{modes: make(map[string]os.FileMode), journal: src}
+	if err := unlockParents(src, []string{"a/d/new"}, killed); err != nil {
+		t.Fatal(err)
+	}
+
+	runCmd(t, app.restoreCmd(), "pin", src, "--in-place", "-y")
+	assertDirMode(t, src, "a/d", 0o755)
+}
+
 func TestInPlaceRestoreThroughRootSymlinkKeepsLocalPaths(t *testing.T) {
 	app := &application{ctx: context.Background()}
 	h := app.newE2E(t)
