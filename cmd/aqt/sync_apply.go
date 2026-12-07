@@ -332,6 +332,11 @@ func (app *application) materializeConflictCopies(c applyCtx, actions []syncengi
 	if cpErr != nil {
 		return cpErr
 	}
+	// The push that follows replaces the remote side, leaving the copy as this
+	// machine's only version of those bytes, so its entry must survive power loss.
+	if err := syncParents(c.root, paths); err != nil {
+		return err
+	}
 	// Record only after the write lands, so a failed/partial download is re-planned
 	// rather than memoized as done; a retry rewrites the same path.
 	for _, cp := range copies {

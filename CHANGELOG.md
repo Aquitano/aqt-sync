@@ -157,7 +157,8 @@ All notable changes to this project are documented in this file.
   next sync pushed that mode to every device. A pull now records the modes it changes
   in `.aqt/unlocked-dirs`, and the next sync restores them before it scans. Conflict
   copies and merged files in a read-only directory now land too, instead of failing
-  every sync with "permission denied".
+  every sync with "permission denied", and a conflict copy is synced to disk before
+  the push that replaces the remote version it holds.
 
 ### Changed
 
