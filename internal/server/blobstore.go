@@ -80,19 +80,30 @@ func (s *Store) removeStaleBlobs(id string, keepNonce []byte) {
 }
 
 func (s *Store) readBlob(id string, nonce []byte) ([]byte, error) {
-	b, err := os.ReadFile(s.blobPath(id, nonce))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, ErrNotFound
+	f, err := s.openBlob(id, nonce)
+	if err != nil {
+		return nil, err
 	}
-	return b, err
+	defer func() { _ = f.Close() }()
+	return readBlobFile(f)
 }
 
 func (s *Store) openBlob(id string, nonce []byte) (*os.File, error) {
-	f, err := os.Open(s.blobPath(id, nonce))
+	f, err := openShared(s.blobPath(id, nonce))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotFound
 	}
 	return f, err
+}
+
+// openShared opens a blob or pack for reading without blocking its removal. os.Open
+// on Windows withholds FILE_SHARE_DELETE, so an update, delete or GC that unlinks the
+// file mid-download fails and orphans it. os.Root opens with delete sharing, so the
+// reader keeps its bytes and the name goes away, as on POSIX. That share mode is
+// os.Root's implementation rather than its documented contract, so
+// TestBlobSupersededMidDownloadIsRemoved pins it on Windows.
+func openShared(path string) (*os.File, error) {
+	return os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 }
 
 func readBlobFile(f *os.File) ([]byte, error) {

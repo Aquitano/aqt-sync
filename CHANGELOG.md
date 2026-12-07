@@ -140,6 +140,12 @@ All notable changes to this project are documented in this file.
   rotation, and the recovery key never worked. Both requests now name their root key,
   and the server refuses a retired one with `409 root_key_changed`.
 
+- On a Windows server, a blob or pack removed while a download was reading it stayed
+  on disk. A deleted resource, a reclaimed link, or an erased account could leave
+  ciphertext behind that nothing removed later, and a GC that hit a pack being
+  downloaded failed. The server now opens the files it serves with delete sharing,
+  so the removal goes through and the download still finishes.
+
 ### Changed
 
 - **`aqt shares` names senders you have not pinned.** `GET /v1/shares` now carries
