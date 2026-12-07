@@ -25,19 +25,24 @@ type Action struct {
 }
 
 // Plan reconciles local and remote against the last-synced base. A path changed
-// on both sides is a Conflict unless the two sides have converged.
+// on both sides is a Conflict unless the two sides have converged. Plan skips every
+// path in local.Ignored, so the device that ignores a path neither pushes a change to
+// it nor applies one.
 func Plan(local, base, remote Manifest) []Action {
-	return plan(local.ByPath(), base.ByPath(), remote.ByPath(), entryDiffers)
+	return plan(local.ByPath(), base.ByPath(), remote.ByPath(), local.Ignored, entryDiffers)
 }
 
 // PlanDirs reconciles directory existence and modes separately from file content.
 func PlanDirs(local, base, remote Manifest) []Action {
-	return plan(local.DirsByPath(), base.DirsByPath(), remote.DirsByPath(), dirDiffers)
+	return plan(local.DirsByPath(), base.DirsByPath(), remote.DirsByPath(), local.Ignored, dirDiffers)
 }
 
-func plan[T any](local, base, remote map[string]T, differs func(T, T) bool) []Action {
+func plan[T any](local, base, remote map[string]T, ignored map[string]bool, differs func(T, T) bool) []Action {
 	var actions []Action
 	for _, path := range unionPaths(local, base, remote) {
+		if ignored[path] {
+			continue
+		}
 		l, lok := local[path]
 		b, bok := base[path]
 		r, rok := remote[path]

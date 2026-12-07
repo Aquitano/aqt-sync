@@ -56,6 +56,10 @@ type Manifest struct {
 	// in the sealed blob or the on-disk base — the entries of an unreadable path are
 	// carried over from the base instead (see keepUnreadable).
 	Skipped []SkippedPath `json:"-"`
+	// Ignored holds the base paths, files and directories, that a scan carried over
+	// because .aqtignore now excludes them (see keepIgnored). Plan acts on none of
+	// them, in either direction. Like Skipped, it never leaves this process.
+	Ignored map[string]bool `json:"-"`
 }
 
 // DirsByPath indexes the tracked directories by path.
