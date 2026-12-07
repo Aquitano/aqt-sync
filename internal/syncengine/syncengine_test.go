@@ -321,6 +321,39 @@ func TestIgnoreGitNegation(t *testing.T) {
 	}
 }
 
+type sinkFunc func(crypto.Chunk, []byte) error
+
+func (f sinkFunc) Add(ch crypto.Chunk, ct []byte) error { return f(ch, ct) }
+
+// A rule removed while a push seals files must not turn a path the walk skipped into
+// a delete of a file that is still on disk. The sink removes the rule after the walk
+// loaded it and before it reaches secret.env.
+func TestTakeKeepsIgnoredPathWhenRuleIsRemovedMidWalk(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeFile(t, dir, "secret.env", []byte("API_KEY=1"))
+	conv := testConv(t)
+	base, err := Take(dir, conv, testChunker(), nil, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, ".aqtignore", []byte("secret.env\n"))
+	writeFile(t, dir, "big.bin", bytes.Repeat([]byte("0123456789abcdef"), 8<<10))
+
+	removeRule := sinkFunc(func(crypto.Chunk, []byte) error {
+		return os.WriteFile(filepath.Join(dir, ".aqtignore"), nil, 0o644)
+	})
+	local, err := Take(dir, conv, testChunker(), &base, removeRule, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range Plan(local, base, base) {
+		if a.Path == "secret.env" {
+			t.Fatalf("removing the rule mid-walk planned %s for secret.env, which is still on disk", a.Kind)
+		}
+	}
+}
+
 func TestPlanThreeWay(t *testing.T) {
 	t.Parallel()
 	mk := func(entries ...Entry) Manifest { return Manifest{Entries: entries} }
