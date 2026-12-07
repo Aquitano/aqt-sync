@@ -3,12 +3,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -293,6 +298,102 @@ func TestSyncPullIntoDirStayingReadOnly(t *testing.T) {
 	assertDirMode(t, replica, "d", 0o555)
 }
 
+// A conflict inside a read-only directory keeps the remote side as a copy beside the
+// file, though the copy is a new entry the directory's mode denies.
+func TestSyncConflictCopyIntoReadOnlyDir(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := readOnlyDirReplicas(t, h)
+
+	writeTree(t, origin, "d/f", "origin")
+	h.sync(origin)
+	writeTree(t, replica, "d/f", "replica")
+	h.syncOpts(replica, syncOptions{conflicts: "copy"})
+	copies := globConflicts(t, replica)
+	if len(copies) != 1 || readTree(t, replica, copies[0]) != "origin" {
+		t.Fatalf("conflict copies = %v, want one holding the remote file", copies)
+	}
+	assertDirMode(t, replica, "d", 0o555)
+}
+
+// A clean text merge inside a read-only directory lands, though the merged file
+// replaces the old one through a new entry the directory's mode denies.
+func TestSyncMergeIntoReadOnlyDir(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := readOnlyDirReplicas(t, h)
+	writeTree(t, origin, "d/f", "one\ntwo\nthree\nfour\n")
+	h.sync(origin)
+	h.sync(replica)
+
+	writeTree(t, origin, "d/f", "ONE\ntwo\nthree\nfour\n")
+	h.sync(origin)
+	writeTree(t, replica, "d/f", "one\ntwo\nthree\nFOUR\n")
+	h.syncOpts(replica, syncOptions{conflicts: "merge"})
+	if got, want := readTree(t, replica, "d/f"), "ONE\ntwo\nthree\nFOUR\n"; got != want {
+		t.Fatalf("merged d/f = %q, want %q", got, want)
+	}
+	assertDirMode(t, replica, "d", 0o555)
+}
+
+// A pull killed while it holds a read-only directory writable must not have the next
+// sync push that temporary mode to every device: the directory gets its mode back.
+func TestSyncAfterKilledPullRestoresDirMode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds the aqt binary and kills it mid-sync")
+	}
+	exe, err := sharedAqtBinary()
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := &application{ctx: context.Background()}
+	var unlockedDir string
+	var armed atomic.Bool
+	stalled := make(chan struct{})
+	var stallOnce sync.Once
+	h := app.newE2EWithProxy(t, func(w http.ResponseWriter, r *http.Request, pass http.HandlerFunc) {
+		if armed.Load() && strings.HasPrefix(r.URL.Path, "/v1/packs/") {
+			if fi, err := os.Stat(unlockedDir); err == nil && fi.Mode().Perm()&0o200 != 0 {
+				stallOnce.Do(func() { close(stalled) })
+				<-r.Context().Done()
+				return
+			}
+		}
+		pass(w, r)
+	})
+	origin, replica := readOnlyDirReplicas(t, h)
+	chmodTree(t, origin, "d", 0o755)
+	if err := os.WriteFile(filepath.Join(origin, "d", "new"), randomBytes(t, 64<<10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	chmodTree(t, origin, "d", 0o555)
+	h.sync(origin)
+
+	unlockedDir = filepath.Join(replica, "d")
+	armed.Store(true)
+	var out bytes.Buffer
+	cmd := exec.Command(exe, "sync", replica)
+	cmd.Stdout, cmd.Stderr = &out, &out
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case <-stalled:
+		_ = cmd.Process.Kill()
+		<-exited
+	case err := <-exited:
+		t.Fatalf("sync finished before it could be killed (%v):\n%s", err, out.String())
+	}
+	armed.Store(false)
+
+	h.sync(replica)
+	assertDirMode(t, replica, "d", 0o555)
+	h.sync(origin)
+	assertDirMode(t, origin, "d", 0o555)
+}
+
 // A symlink the pull replaces with a directory must not let the unlock reach the
 // directory it points to, even when a sibling path already visited the symlink.
 func TestUnlockParentsStopsAtSymlink(t *testing.T) {
@@ -312,4 +413,53 @@ func TestUnlockParentsStopsAtSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDirMode(t, outside, "sub", 0o555)
+}
+
+// A journal left by a killed pull is replayed later, after the user may have
+// replaced a recorded directory's parent with a symlink. The replay must not
+// follow it out of the root.
+func TestUnlockedDirsReplayStopsAtSymlink(t *testing.T) {
+	if !supportsPOSIXPermissions {
+		t.Skip("POSIX directory write permissions are not enforced on Windows")
+	}
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(outside, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".aqt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMarker(root, unlockedDirsFile, map[string]os.FileMode{"a/b": os.ModeDir | 0o555, ".": os.ModeDir | 0o750}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "a")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	if err := restoreUnlockedDirs(root); err != nil {
+		t.Fatal(err)
+	}
+	assertDirMode(t, outside, "b", 0o755)
+	assertDirMode(t, root, ".", 0o750)
+}
+
+// A journaled directory whose parent a later pull replaced with a file is gone, not
+// an error: the replay must clear the journal rather than fail every sync after it.
+func TestUnlockedDirsReplayClearsAfterParentBecameFile(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".aqt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMarker(root, unlockedDirsFile, map[string]os.FileMode{"a/b": os.ModeDir | 0o555}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a"), []byte("now a file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreUnlockedDirs(root); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if m, err := loadMarker[map[string]os.FileMode](root, unlockedDirsFile); err != nil || m.Present {
+		t.Fatalf("journal still present (%v) after the replay", err)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -72,6 +73,10 @@ func mergeConflictBytes(base, local, remote []byte) (primary, copy []byte, merge
 // take the conflict-copy path, which streams to disk and holds nothing. A var so a
 // test can reach the boundary without allocating its way there.
 var maxMergedBytesHeld = 128 << 20
+
+// syncParents is syncengine.SyncParents, a variable so a test can see which directories
+// a sync makes durable before the push.
+var syncParents = syncengine.SyncParents
 
 // resolveTextMerges materializes the three versions of each regular-file conflict,
 // combines clean non-overlapping edits, and seals the result for the pending PUT.
@@ -292,7 +297,7 @@ func dropVanished[T any](recorded, local, remote map[string]T) {
 // disk even if the push dies mid-apply. The primary path is resolved local-wins by the
 // classifier. Copies land at fresh, collision-checked paths, so they never overwrite
 // anything and skip the download drift guard.
-func (app *application) materializeConflictCopies(c applyCtx, actions []syncengine.Action, mergeFallback map[string]bool, remoteByPath map[string]syncengine.Entry) error {
+func (app *application) materializeConflictCopies(c applyCtx, actions []syncengine.Action, mergeFallback map[string]bool, remoteByPath map[string]syncengine.Entry) (err error) {
 	if c.mode != conflictCopy && c.mode != conflictMerge {
 		return nil
 	}
@@ -310,6 +315,15 @@ func (app *application) materializeConflictCopies(c applyCtx, actions []syncengi
 		return nil
 	}
 	entries := copyEntries(copies)
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		paths[i] = e.Path
+	}
+	unlocked := &writableDirs{modes: make(map[string]fs.FileMode), journal: c.root}
+	defer func() { err = errors.Join(err, unlocked.restore()) }()
+	if err := unlockParents(c.root, paths, unlocked); err != nil {
+		return err
+	}
 	cpProg := app.newProgressBar("writing conflict copies", entriesBytes(entries))
 	// A conflict copy lands at a fresh untracked path, so it has no base entry to
 	// stamp an mtime on; the next scan picks it up as a local add.
@@ -317,6 +331,11 @@ func (app *application) materializeConflictCopies(c applyCtx, actions []syncengi
 	cpProg.finish(cpErr == nil)
 	if cpErr != nil {
 		return cpErr
+	}
+	// Once the push replaces the remote side, the copy is this machine's only version
+	// of those bytes, so its directory entry has to survive power loss first.
+	if err := syncParents(c.root, paths); err != nil {
+		return err
 	}
 	// Record only after the write lands, so a failed/partial download is re-planned
 	// rather than memoized as done; a retry rewrites the same path.
@@ -361,6 +380,15 @@ func (app *application) pushMergedManifest(c applyCtx, st applyState) (int, erro
 // conflict, its base record is left at the pre-merge entry, and the next sync re-plans
 // it against the committed merge.
 func landCleanMerges(c applyCtx, merges []cleanMerge, newBase map[string]syncengine.Entry) (landed []cleanMerge, conflicts []string, err error) {
+	paths := make([]string, len(merges))
+	for i, resolution := range merges {
+		paths[i] = resolution.path
+	}
+	unlocked := &writableDirs{modes: make(map[string]fs.FileMode), journal: c.root}
+	defer func() { err = errors.Join(err, unlocked.restore()) }()
+	if err := unlockParents(c.root, paths, unlocked); err != nil {
+		return nil, nil, err
+	}
 	baseByPath := c.base.ByPath()
 	landed = make([]cleanMerge, 0, len(merges))
 	for _, resolution := range merges {
@@ -415,7 +443,7 @@ func (app *application) applyLocalTree(c applyCtx, st applyState, w localApply, 
 	// A directory whose mode denies write still has to take this pull's writes and
 	// removals, so every existing parent on the way is writable until the end, then
 	// gets its mode back unless the merge records a new one.
-	unlocked := &writableDirs{modes: make(map[string]fs.FileMode)}
+	unlocked := &writableDirs{modes: make(map[string]fs.FileMode), journal: c.root}
 	defer func() { err = errors.Join(err, unlocked.restore()) }()
 	if err := unlockParents(c.root, w.touchedPaths(nil), unlocked); err != nil {
 		return w, err
@@ -525,6 +553,20 @@ func unlockParents(root string, paths []string, dirs *writableDirs) error {
 	return nil
 }
 
+// restoreUnlockedDirs puts back the modes recorded in .aqt/unlocked-dirs. The record
+// exists only when a sync was killed while it held those directories writable.
+func restoreUnlockedDirs(root string) error {
+	journal, err := loadMarker[map[string]fs.FileMode](root, unlockedDirsFile)
+	if err != nil || !journal.Present {
+		return err
+	}
+	dirs := &writableDirs{modes: make(map[string]fs.FileMode), journal: root}
+	for _, rel := range slices.Sorted(maps.Keys(journal.Payload)) {
+		dirs.remember(filepath.Join(root, filepath.FromSlash(rel)), journal.Payload[rel])
+	}
+	return dirs.restore()
+}
+
 // persistSyncState records what this pass established: the new base manifest, and the
 // remote version it was reconciled against.
 func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersion int) error {
@@ -626,7 +668,7 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 		mergedPaths[i] = resolution.path
 	}
 
-	if err := syncengine.SyncParents(c.root, work.touchedPaths(mergedPaths)); err != nil {
+	if err := syncParents(c.root, work.touchedPaths(mergedPaths)); err != nil {
 		return err
 	}
 	if err := app.persistSyncState(c, st, syncedVersion); err != nil {

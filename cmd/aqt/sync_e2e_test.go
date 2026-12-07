@@ -16,7 +16,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -368,6 +370,58 @@ func TestSyncConflictCopyDirWithIgnoredContentReplacedByFile(t *testing.T) {
 	}
 	if got := readTree(t, origin, copies[0]); got != "origin file" {
 		t.Fatalf("origin copy %s = %q", copies[0], got)
+	}
+}
+
+// The conflict copy is the only local copy of the remote bytes the push replaces, so
+// the directory entry it was renamed into must be durable before the push commits.
+func TestSyncConflictCopyDurableBeforePush(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	var mu sync.Mutex
+	var events []string
+	record := func(event string) {
+		mu.Lock()
+		defer mu.Unlock()
+		events = append(events, event)
+	}
+	h := app.newE2EWithProxy(t, func(w http.ResponseWriter, r *http.Request, pass http.HandlerFunc) {
+		if r.Method == http.MethodPut && r.URL.Path == "/v1/resources" {
+			record("push")
+		}
+		pass(w, r)
+	})
+	realSyncParents := syncParents
+	syncParents = func(root string, paths []string) error {
+		for _, p := range paths {
+			record("sync " + p)
+		}
+		return realSyncParents(root, paths)
+	}
+	t.Cleanup(func() { syncParents = realSyncParents })
+
+	origin := t.TempDir()
+	h.init(origin)
+	writeTree(t, origin, "f", "base")
+	h.sync(origin)
+	replica := t.TempDir()
+	h.clone(h.folderID(origin), replica)
+	writeTree(t, origin, "f", "origin")
+	h.sync(origin)
+	writeTree(t, replica, "f", "replica")
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+
+	h.syncOpts(replica, syncOptions{conflicts: "copy"})
+	copies := globConflicts(t, replica)
+	if len(copies) != 1 {
+		t.Fatalf("conflict copies = %v, want one", copies)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	synced, pushed := slices.Index(events, "sync "+copies[0]), slices.Index(events, "push")
+	if synced < 0 || pushed < 0 || synced > pushed {
+		t.Fatalf("events = %v, want %s synced before the push", events, copies[0])
 	}
 }
 
