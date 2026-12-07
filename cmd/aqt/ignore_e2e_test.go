@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package main
+
+import (
+	"context"
+	"testing"
+)
+
+// Before the CRLF fix, every rule in a CRLF .aqtignore kept its \r and matched
+// nothing, so the files it named were synced. Upgrading makes the rules match. That
+// must stop syncing those files on the upgraded device, not delete them on a device
+// still running the old client. A first syncs with a CRLF rule file that names
+// nothing, which is how the old client read any CRLF file, then switches to one that
+// names secrets.env. B still scans with the rules it had, like the old client.
+func TestCRLFIgnoreUpgradeKeepsFilesOnOldClients(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	a := t.TempDir()
+	h.init(a)
+	writeTree(t, a, ".aqtignore", "#\r\n")
+	writeTree(t, a, "secrets.env", "API_KEY=1")
+	h.sync(a)
+	b := t.TempDir()
+	h.clone(h.folderID(a), b)
+
+	writeTree(t, a, ".aqtignore", "secrets.env\r\n")
+	h.sync(a)
+	h.sync(b)
+	if got := readTree(t, b, "secrets.env"); got != "API_KEY=1" {
+		t.Fatalf("B's secrets.env = %q after A started ignoring it", got)
+	}
+}
+
+// A rule added on A for a path already synced stops syncing it on A. B scans before
+// it pulls the new .aqtignore, so the path must survive there and on the server.
+func TestNewIgnoreRuleKeepsTrackedPathElsewhere(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	a := t.TempDir()
+	h.init(a)
+	writeTree(t, a, "media/clip.bin", "v1")
+	h.sync(a)
+	b := t.TempDir()
+	h.clone(h.folderID(a), b)
+
+	writeTree(t, a, ".aqtignore", "media/\n")
+	h.sync(a)
+	h.sync(b)
+	if got := readTree(t, b, "media/clip.bin"); got != "v1" {
+		t.Fatalf("B's media/clip.bin = %q after A ignored media/", got)
+	}
+	c := t.TempDir()
+	h.clone(h.folderID(a), c)
+	if got := readTree(t, c, "media/clip.bin"); got != "v1" {
+		t.Fatalf("server's media/clip.bin = %q after A ignored media/", got)
+	}
+}
+
+// A device that ignores a synced path keeps its own copy. An edit and a delete from a
+// device that still syncs the path change the server and never the ignoring device's
+// file.
+func TestIgnoredPathKeepsLocalCopyAgainstRemoteChanges(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	a := t.TempDir()
+	h.init(a)
+	writeTree(t, a, "edited.env", "A's edited.env")
+	writeTree(t, a, "deleted.env", "A's deleted.env")
+	h.sync(a)
+	b := t.TempDir()
+	h.clone(h.folderID(a), b)
+	writeTree(t, b, "edited.env", "B's edit")
+	removeTree(t, b, "deleted.env")
+	h.sync(b)
+
+	writeTree(t, a, ".aqtignore", "*.env\n")
+	h.sync(a)
+	for _, name := range []string{"edited.env", "deleted.env"} {
+		if got, want := readTree(t, a, name), "A's "+name; got != want {
+			t.Fatalf("A's ignored %s = %q, want %q", name, got, want)
+		}
+	}
+	c := t.TempDir()
+	h.clone(h.folderID(a), c)
+	if got := readTree(t, c, "edited.env"); got != "B's edit" {
+		t.Fatalf("server's edited.env = %q, want B's edit", got)
+	}
+	assertAbsent(t, c, "deleted.env")
+}
