@@ -544,6 +544,9 @@ func (s *Store) ResourceObjectSlices(resourceID, caller string, ids []string) (s
 // an X-Wing enc key — gets a deterministic decoy (200, not 404): a real keypair derived
 // from the server secret, self-signed like a genuine one, so the response is
 // indistinguishable on the wire and a grant wrapped to it simply never decrypts.
+// The decoy costs a few hundred microseconds of key derivation and signing, so every
+// lookup builds it: built only for unknown emails, the response time alone would say
+// which emails have accounts.
 func (s *Server) handleAccountKeys(c *gin.Context) {
 	// Normalized once, for the real lookup and the decoy alike (see decoyStream).
 	email := api.NormalizeEmail(c.Query("email"))
@@ -551,10 +554,10 @@ func (s *Server) handleAccountKeys(c *gin.Context) {
 		abort(c, http.StatusBadRequest, "email query param required")
 		return
 	}
+	decoy := s.decoyAccountKeys(email)
 	keys, err := s.store.AccountKeysByEmail(email)
 	if errors.Is(err, ErrNotFound) {
-		c.JSON(http.StatusOK, s.decoyAccountKeys(email))
-		return
+		keys, err = decoy, nil
 	}
 	if err != nil {
 		abort(c, http.StatusInternalServerError, "lookup failed")
