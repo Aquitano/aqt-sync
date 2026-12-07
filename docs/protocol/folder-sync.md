@@ -417,6 +417,10 @@ trailing-slash directory rules. `.aqt/` and `.git/` are always ignored — a tra
 tree syncs working files, never a live git directory — though a later `!`-rule can
 re-include.
 
+A rule stops syncing a path but never deletes it. A device that ignores a path it
+synced before keeps its own copy and neither sends nor applies changes to it, while the
+server keeps the last synced version for the other devices and for a fresh clone.
+
 `aqt init` seeds common build-artifact and cache excludes (`node_modules/`, `.next/`,
 `target/`, `__pycache__/`, `dist/`, …) so regenerable outputs stay out of the sync by
 default; edit or `!`-re-include any line.

@@ -91,6 +91,15 @@ All notable changes to this project are documented in this file.
   suspended account kept syncing until the entry expired. The server now reads the
   flag with the token on every request, so `enable` and `delete` are immediate too.
 
+- **Ignoring a path that was already synced deleted it from the server and from the
+  devices that still synced it.** A scan leaves ignored paths out, so the next sync
+  read the path as deleted locally and pushed the delete. Now the server and those
+  devices keep its last synced version, and the device that ignores it keeps its own
+  copy and no longer sends or applies changes to it. Upgrading would have done this
+  without any edit, because this release makes the rules in a CRLF `.aqtignore` match.
+  The files those rules name now stop syncing after the upgrade and stay on the server
+  and on other devices.
+
 - An `.aqtignore` saved with CRLF line endings ignored nothing, because every rule
   kept its trailing `\r`. Rules now match as they do with LF endings.
 

@@ -11,7 +11,9 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -283,6 +285,7 @@ func ScanReusing(dir string, base *Manifest, rehash bool) (Manifest, error) {
 	})
 	m.Skipped = skips.paths
 	keepUnreadable(&m, base)
+	keepIgnored(&m, base, dir)
 	keepUnsupportedLinks(&m, base, dir)
 	sortEntries(m.Entries)
 	sortDirs(m.Dirs)
@@ -324,6 +327,103 @@ func keepUnreadable(m *Manifest, base *Manifest) {
 // underPath reports whether p is root itself or lies beneath it.
 func underPath(root, p string) bool {
 	return p == root || strings.HasPrefix(p, root+"/")
+}
+
+// keepIgnored re-adds base's record of every path the scan left out because the
+// .aqtignore rules under dir now exclude it, and lists those paths in m.Ignored. An
+// ignore rule stops syncing a path; reading its absence as a local delete would remove
+// it from the server and from every other device. A base path is not kept when the
+// scan recorded something at that path, or a file or symlink above it, because the
+// merged tree cannot hold both.
+func keepIgnored(m *Manifest, base *Manifest, dir string) {
+	if base == nil {
+		return
+	}
+	isFile := make(map[string]bool, len(m.Entries)+len(m.Dirs))
+	for _, d := range m.Dirs {
+		isFile[d.Path] = false
+	}
+	for _, e := range m.Entries {
+		isFile[e.Path] = true
+	}
+	free := func(p string) bool {
+		if _, scanned := isFile[p]; scanned {
+			return false
+		}
+		for parent := path.Dir(p); parent != "."; parent = path.Dir(parent) {
+			if isFile[parent] {
+				return false
+			}
+		}
+		return true
+	}
+	rules := newIgnoreRules(dir)
+	keep := func(p string, isDir bool) bool {
+		if !free(p) || !rules.ignores(p, isDir) {
+			return false
+		}
+		if m.Ignored == nil {
+			m.Ignored = map[string]bool{}
+		}
+		m.Ignored[p] = true
+		return true
+	}
+	for _, e := range base.Entries {
+		if keep(e.Path, false) {
+			m.Entries = append(m.Entries, e)
+		}
+	}
+	for _, d := range base.Dirs {
+		if keep(d.Path, true) {
+			m.Dirs = append(m.Dirs, d)
+		}
+	}
+}
+
+// ignoreRules answers whether the .aqtignore files under root exclude a path,
+// including a path that no longer exists. It reads each directory's rules once and
+// applies them as walkFiles does. A directory that does not exist adds no rules.
+type ignoreRules struct {
+	root string
+	dirs map[string]dirRules
+}
+
+// dirRules holds the rules loaded down to one directory. ignored is set instead when
+// the rules exclude that directory or one above it.
+type dirRules struct {
+	ig      *Ignore
+	ignored bool
+}
+
+func newIgnoreRules(root string) *ignoreRules {
+	ig := newIgnore()
+	ig.loadDir(root, "")
+	return &ignoreRules{root: root, dirs: map[string]dirRules{".": {ig: ig}}}
+}
+
+func (r *ignoreRules) at(dir string) dirRules {
+	if d, ok := r.dirs[dir]; ok {
+		return d
+	}
+	d := r.at(path.Dir(dir))
+	switch {
+	case d.ignored:
+	case d.ig.Match(dir, true):
+		d.ignored = true
+	default:
+		ig := &Ignore{scopes: slices.Clip(d.ig.scopes)}
+		ig.loadDir(filepath.Join(r.root, filepath.FromSlash(dir)), dir)
+		d.ig = ig
+	}
+	r.dirs[dir] = d
+	return d
+}
+
+// ignores reports whether the rules exclude rel, a directory if isDir and otherwise a
+// file or symlink.
+func (r *ignoreRules) ignores(rel string, isDir bool) bool {
+	d := r.at(path.Dir(rel))
+	return d.ignored || d.ig.Match(rel, isDir)
 }
 
 // keepUnsupportedLinks re-adds base's symlink entries the walk did not see when the
@@ -418,17 +518,7 @@ func Skips(dir, rel string, mode fs.FileMode) bool {
 	if special(mode) && utf8.ValidString(rel) {
 		return true
 	}
-	ig := newIgnore()
-	ig.loadDir(dir, "")
-	parts := strings.Split(rel, "/")
-	for i := 1; i < len(parts); i++ {
-		parent := strings.Join(parts[:i], "/")
-		if ig.Match(parent, true) {
-			return true
-		}
-		ig.loadDir(filepath.Join(dir, filepath.FromSlash(parent)), parent)
-	}
-	return ig.Match(rel, mode.IsDir())
+	return newIgnoreRules(dir).ignores(rel, mode.IsDir())
 }
 
 // special reports whether mode is a device, socket, fifo, or other type a scan never
@@ -518,6 +608,7 @@ func Take(dir string, conv crypto.ConvergenceKey, chunker ChunkSelector, base *M
 	}
 	m.Skipped = skips.paths
 	keepUnreadable(&m, base)
+	keepIgnored(&m, base, dir)
 	keepUnsupportedLinks(&m, base, dir)
 	sortEntries(m.Entries)
 	sortDirs(m.Dirs)
