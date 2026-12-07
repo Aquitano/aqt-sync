@@ -317,6 +317,9 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 		prog.finish(true)
 		warnSkipped(local.Skipped)
 	}
+	if err := refuseWindowsNames(local.Entries, local.Dirs); err != nil {
+		return err
+	}
 
 	// Seal the base tree's node ciphertexts once, up front, and reuse them across every
 	// reconcile attempt. This is the base-serving map the reuse read consults so an
