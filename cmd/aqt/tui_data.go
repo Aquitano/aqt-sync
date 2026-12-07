@@ -201,9 +201,10 @@ func (c *tuiCtx) remoteStatusCmd() tea.Cmd {
 				if inc, ierr := incomingFiles(ctx.cl, res, base, local.Ignored, ctx.mk); ierr == nil {
 					note := fmt.Sprintf("incoming: %d change(s) to pull", inc.total())
 					if inc.total() == 0 {
-						// A version-only delta (a policy change, a key rotation bump)
-						// carries no entries; "0 change(s) to pull" reads as drift.
-						note = "up to date with the server (metadata-only change)"
+						// A version-only delta (a policy change, a key rotation bump) or
+						// one touching only ignored paths has nothing to pull; "0
+						// change(s) to pull" reads as drift.
+						note = "up to date with the server (no changes to pull)"
 					}
 					return tuiRemoteMsg{incoming: inc, fileLevel: true, note: note}
 				}
