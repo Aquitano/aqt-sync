@@ -144,6 +144,39 @@ func TestWindowsRefusesTrailingDotBeforeConflictCopy(t *testing.T) {
 	}
 }
 
+// Windows 11 stores nul.txt as a plain file, so a Windows scan can hold one. Once
+// pushed, every Windows device would refuse the remote tree, this one included,
+// and a local rename could no longer reach the server to clear it.
+func TestWindowsRefusesUnsafeLocalName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 10 opens the NUL device for nul.txt, so the file cannot be created here")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	dir := t.TempDir()
+	h.init(dir)
+	h.sync(dir)
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	writeTree(t, dir, "nul.txt", "win11")
+	err := app.runSync(dir, syncOptions{})
+	if err == nil || !strings.Contains(err.Error(), "nul.txt") {
+		t.Fatalf("Windows sync of a local nul.txt: %v", err)
+	}
+	if err := os.Rename(filepath.Join(dir, "nul.txt"), filepath.Join(dir, "null.txt")); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(dir)
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "")
+	replica := t.TempDir()
+	h.clone(h.folderID(dir), replica)
+	if got := readTree(t, replica, "null.txt"); got != "win11" {
+		t.Fatalf("null.txt = %q after the rename", got)
+	}
+	assertAbsent(t, replica, "nul.txt")
+}
+
 // Every Windows clone must refuse notes., not only one into a case-folding
 // directory: a per-directory case-sensitive folder still lands it as notes.
 func TestWindowsCloneRefusesTrailingDot(t *testing.T) {
