@@ -159,6 +159,18 @@ All notable changes to this project are documented in this file.
   copies and merged files in a read-only directory now land too, instead of failing
   every sync with "permission denied". Sync also fsyncs a conflict copy's directory
   before the push that replaces the remote version the copy holds.
+- The grant-target lookup (`GET /v1/account/keys`) no longer reveals by timing which
+  emails have accounts. It derived and signed its placeholder keys only after the
+  lookup missed, so an unknown email answered about 200µs slower, and any signed-in
+  device could tell registered emails apart, on invite-only servers too. Every
+  lookup now derives them.
+
+- **Suspending an account now stops its public links.** `aqt-server admin accounts
+  disable` locked out the account's devices, but its public links kept serving
+  downloads and share pages to anyone who held them. While the account is suspended,
+  its links answer `404` like a missing link without spending a `--burn` or
+  `--max-reads` read, and `enable` brings back every link that has not expired
+  meanwhile.
 
 ### Changed
 

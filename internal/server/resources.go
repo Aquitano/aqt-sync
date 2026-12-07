@@ -363,6 +363,11 @@ func (s *Store) OpenResourceUncounted(id, requireOwner string) (res api.GetResou
 	return res, nil, false, fmt.Errorf("resource %s: row names a blob that does not exist", id)
 }
 
+// ownerSuspended is true in a query over resources when an operator has suspended the
+// row's owner. A suspended owner's public links answer as if they did not exist, on
+// every route a link holder can reach.
+const ownerSuspended = `EXISTS (SELECT 1 FROM accounts WHERE accounts.owner_handle = resources.owner_handle AND accounts.disabled_at > 0)`
+
 func (s *Store) getResourceUncounted(id, requireOwner string) (api.GetResourceResponse, bool, error) {
 	var (
 		out         api.GetResourceResponse
@@ -380,23 +385,17 @@ func (s *Store) getResourceUncounted(id, requireOwner string) (api.GetResourceRe
 		createdAt   int64
 		updatedAt   int64
 		compactAt   int
+		suspended   bool
 	)
 	err := s.rdb.QueryRow(
-		`SELECT owner_handle, visibility, encrypted_meta, wrapped_key, blob_nonce, version, min_client, expires_at, max_reads, reads, reclaimed, created_at, updated_at, compact_at
+		`SELECT owner_handle, visibility, encrypted_meta, wrapped_key, blob_nonce, version, min_client, expires_at, max_reads, reads, reclaimed, created_at, updated_at, compact_at, `+ownerSuspended+`
 		 FROM resources WHERE id = ?`, id,
-	).Scan(&owner, &visibility, &metaJSON, &wrappedJSON, &nonce, &version, &minClient, &expiresAt, &maxReads, &reads, &reclaimed, &createdAt, &updatedAt, &compactAt)
+	).Scan(&owner, &visibility, &metaJSON, &wrappedJSON, &nonce, &version, &minClient, &expiresAt, &maxReads, &reads, &reclaimed, &createdAt, &updatedAt, &compactAt, &suspended)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, false, ErrNotFound
 	}
 	if err != nil {
 		return out, false, err
-	}
-
-	// A reclaimed tombstone is gone for everyone (its ciphertext is deleted), including
-	// the owner; the owner reaches it only to `aqt rm` the row. Short-circuit before any
-	// blob load, whose file no longer exists.
-	if reclaimed {
-		return out, false, ErrGone
 	}
 
 	vis := api.Visibility(visibility)
@@ -417,8 +416,14 @@ func (s *Store) getResourceUncounted(id, requireOwner string) (api.GetResourceRe
 		}
 	}
 	isGrantee := grantKey != nil
-	if vis == api.Private && !isOwner && !isGrantee {
+	if (vis == api.Private || suspended) && !isOwner && !isGrantee {
 		return out, false, ErrNotFound
+	}
+	// A reclaimed tombstone is gone for everyone (its ciphertext is deleted), including
+	// the owner; the owner reaches it only to `aqt rm` the row. Short-circuit before any
+	// blob load, whose file no longer exists.
+	if reclaimed {
+		return out, false, ErrGone
 	}
 	// A non-owner read of a public link is subject to the lifecycle policy. Expiry is a
 	// pure time check (no state to mutate); the max-reads count is left to the caller,
@@ -540,7 +545,7 @@ func (s *Store) PublicResourcePreflight(id string) (api.PublicResourcePreflight,
 		reclaimed  bool
 	)
 	err := s.rdb.QueryRow(
-		`SELECT visibility, encrypted_meta, min_client, expires_at, max_reads, reads, reclaimed FROM resources WHERE id = ?`, id,
+		`SELECT visibility, encrypted_meta, min_client, expires_at, max_reads, reads, reclaimed FROM resources WHERE id = ? AND NOT `+ownerSuspended, id,
 	).Scan(&visibility, &metaJSON, &minClient, &expiresAt, &maxReads, &reads, &reclaimed)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && api.Visibility(visibility) != api.Public {
 		return api.PublicResourcePreflight{}, ErrNotFound
@@ -580,7 +585,7 @@ func (s *Store) ResourceVisibility(id string) (vis api.Visibility, gone bool, er
 		reclaimed bool
 	)
 	err = s.rdb.QueryRow(
-		`SELECT visibility, expires_at, max_reads, reads, reclaimed FROM resources WHERE id = ?`, id,
+		`SELECT visibility, expires_at, max_reads, reads, reclaimed FROM resources WHERE id = ? AND NOT `+ownerSuspended, id,
 	).Scan(&visStr, &expiresAt, &maxReads, &reads, &reclaimed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, ErrNotFound
