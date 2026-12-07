@@ -119,3 +119,26 @@ func TestIgnoredPathInDirReplacedByFileResolvesAsClash(t *testing.T) {
 	}
 	h.sync(a)
 }
+
+// Deleting a directory this device ignores is its own change. A later pull that
+// removes an unrelated file must not recreate it.
+func TestDeletedIgnoredDirStaysDeletedAcrossPulls(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	a := t.TempDir()
+	h.init(a)
+	writeTree(t, a, "media/clip.bin", "v1")
+	writeTree(t, a, "notes.txt", "n")
+	h.sync(a)
+	b := t.TempDir()
+	h.clone(h.folderID(a), b)
+	writeTree(t, a, ".aqtignore", "media/\n")
+	h.sync(a)
+	removeTree(t, a, "media/clip.bin")
+	removeTree(t, a, "media")
+
+	removeTree(t, b, "notes.txt")
+	h.sync(b)
+	h.sync(a)
+	assertAbsent(t, a, "media")
+}
