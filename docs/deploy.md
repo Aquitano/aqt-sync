@@ -394,7 +394,9 @@ re-login loop that cannot succeed. Nothing is deleted and no key is destroyed, s
 The account's public links stop while it is suspended. Every route a link holder
 reaches answers `404`, and the share page shows its not-found view, exactly as for a
 link that never existed. A read refused this way spends none of a `--max-reads` or
-`--burn` link's reads, so `enable` brings each link back as it was. Grants to other
+`--burn` link's reads, so `enable` brings each link back with its reads intact. An
+`--expire` clock keeps running while the account is suspended, so a link that expires
+meanwhile is reclaimed as usual. Grants to other
 accounts are not suspended: a grantee can still read what the account shared with
 them.
 

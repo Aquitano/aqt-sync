@@ -169,7 +169,8 @@ All notable changes to this project are documented in this file.
   disable` locked out the account's devices, but its public links kept serving
   downloads and share pages to anyone who held them. While the account is suspended,
   its links answer `404` like a missing link without spending a `--burn` or
-  `--max-reads` read, and `enable` brings them back unchanged.
+  `--max-reads` read, and `enable` brings back every link that has not expired
+  meanwhile.
 
 ### Changed
 
