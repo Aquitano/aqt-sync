@@ -72,7 +72,6 @@ func TestWindowsRefusesTrailingDotRename(t *testing.T) {
 	h := app.newE2E(t)
 	windows := func(on string) {
 		t.Setenv("AQT_TEST_WINDOWS_NAMES", on)
-		t.Setenv("AQT_TEST_CASE_INSENSITIVE", on)
 	}
 	dir := t.TempDir()
 	h.init(dir)

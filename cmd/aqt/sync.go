@@ -73,6 +73,13 @@ func warnSkipped(skipped []syncengine.SkippedPath) {
 	}
 }
 
+// windowsNames reports whether this device stores names the way Win32 does, which
+// holds in every Windows directory whether or not it folds case.
+// AQT_TEST_WINDOWS_NAMES=1 turns it on off Windows, so tests can exercise it.
+func windowsNames() bool {
+	return runtime.GOOS == "windows" || os.Getenv("AQT_TEST_WINDOWS_NAMES") == "1"
+}
+
 // refuseCaseCollisions fails an operation whose manifest holds paths that differ
 // only by case, Unicode normalization, or trailing dots and spaces. Materializing
 // them on a case-insensitive filesystem (the macOS and Windows defaults) collapses
@@ -81,10 +88,9 @@ func warnSkipped(skipped []syncengine.SkippedPath) {
 // silently. Push refuses regardless of the local filesystem: creating such a tree
 // remotely arms the same trap for every other device. On Windows it also refuses
 // names Windows cannot store as given (syncengine.WindowsUnsafePaths), which would
-// land under a different path or none. AQT_TEST_WINDOWS_NAMES=1 applies the Windows
-// check on any OS, so tests can exercise it off Windows.
+// land under a different path or none.
 func refuseCaseCollisions(entries []syncengine.Entry, dirs []syncengine.DirEntry) error {
-	if runtime.GOOS == "windows" || os.Getenv("AQT_TEST_WINDOWS_NAMES") == "1" {
+	if windowsNames() {
 		if bad := syncengine.WindowsUnsafePaths(entries, dirs); len(bad) > 0 {
 			return fmt.Errorf("refusing to sync %d path(s) Windows cannot store as given (first: %q): a backslash, a trailing dot or space, or a device name such as CON or nul.txt would land under a different path or none, and the next sync would rename or delete it everywhere; rename them on the device that created them",
 				len(bad), bad[0])
