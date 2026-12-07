@@ -88,3 +88,34 @@ func TestIgnoredPathKeepsLocalCopyAgainstRemoteChanges(t *testing.T) {
 	}
 	assertAbsent(t, c, "deleted.env")
 }
+
+// A device that ignores a synced d/f keeps it when another device replaces d with a
+// file. The kept file is content in the way of that download, so the clash resolves
+// as it does for any untracked content instead of failing every sync.
+func TestIgnoredPathInDirReplacedByFileResolvesAsClash(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	a := t.TempDir()
+	h.init(a)
+	writeTree(t, a, "d/f", "A's f")
+	h.sync(a)
+	b := t.TempDir()
+	h.clone(h.folderID(a), b)
+	writeTree(t, a, ".aqtignore", "f\n")
+	h.sync(a)
+
+	removeTree(t, b, "d/f")
+	removeTree(t, b, "d")
+	writeTree(t, b, "d", "B's file")
+	h.sync(b)
+
+	h.syncOpts(a, syncOptions{conflicts: "copy"})
+	if got := readTree(t, a, "d/f"); got != "A's f" {
+		t.Fatalf("A's ignored d/f = %q", got)
+	}
+	copies := globConflicts(t, a)
+	if len(copies) != 1 || readTree(t, a, copies[0]) != "B's file" {
+		t.Fatalf("conflict copies = %v, want one holding B's file", copies)
+	}
+	h.sync(a)
+}
