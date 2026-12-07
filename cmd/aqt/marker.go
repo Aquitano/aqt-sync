@@ -29,6 +29,13 @@ type interruptedRestore struct {
 
 const restoreMarkerFile = "restore-in-progress"
 
+// unlockedDirsFile is .aqt/unlocked-dirs: the mode each read-only directory had before
+// a sync made it writable, keyed by root-relative path. A sync killed before putting
+// the modes back leaves it for the next sync, which restores them before scanning. It
+// is cleared before the base is saved: it still lists a directory the pull gave a new
+// mode, and reverting that one is only safe while the base predates the new mode.
+const unlockedDirsFile = "unlocked-dirs"
+
 func writeMarker[T any](root, name string, payload T) error {
 	b, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

@@ -720,10 +720,12 @@ func mkdirLike(root, like, rel string, dirs *writableDirs) error {
 
 // writableDirs keeps parents writable until all writes into them finish, then
 // restores their original modes from children to parents, including when a write
-// fails.
+// fails. With journal set to a tracked root, the original modes are recorded in its
+// .aqt/unlocked-dirs before each change, and the record is dropped once all are back.
 type writableDirs struct {
-	modes map[string]fs.FileMode
-	order []string
+	modes   map[string]fs.FileMode
+	order   []string
+	journal string
 }
 
 func (d *writableDirs) remember(path string, mode fs.FileMode) {
@@ -738,7 +740,25 @@ func (d *writableDirs) writable(path string, mode fs.FileMode) error {
 		return nil
 	}
 	d.remember(path, mode)
+	if err := d.saveJournal(); err != nil {
+		return err
+	}
 	return os.Chmod(path, mode|0o700)
+}
+
+func (d *writableDirs) saveJournal() error {
+	if d.journal == "" {
+		return nil
+	}
+	rel := make(map[string]fs.FileMode, len(d.modes))
+	for path, mode := range d.modes {
+		r, err := filepath.Rel(d.journal, path)
+		if err != nil {
+			return err
+		}
+		rel[filepath.ToSlash(r)] = mode
+	}
+	return writeMarker(d.journal, unlockedDirsFile, rel)
 }
 
 // keep drops path from the restore, for a directory whose mode has since been set
@@ -762,7 +782,10 @@ func (d *writableDirs) restore() error {
 			errs = append(errs, fmt.Errorf("restore directory permissions for %s: %w", path, err))
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) > 0 || d.journal == "" {
+		return errors.Join(errs...)
+	}
+	return clearMarker(d.journal, unlockedDirsFile)
 }
 
 // removeRestoreBackup can delete read-only old directories after a successful

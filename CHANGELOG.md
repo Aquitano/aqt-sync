@@ -153,6 +153,9 @@ All notable changes to this project are documented in this file.
   ciphertext behind that nothing removed later, and a GC that hit a pack being
   downloaded failed. The server now opens the files it serves with delete sharing,
   so the removal goes through and the download still finishes.
+- A sync killed while pulling into a read-only directory left it writable, and the
+  next sync pushed that mode to every device. A pull now records the modes it changes
+  in `.aqt/unlocked-dirs`, and the next sync restores them before it scans.
 
 ### Changed
 

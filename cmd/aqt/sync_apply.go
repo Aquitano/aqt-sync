@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -419,7 +420,7 @@ func (app *application) applyLocalTree(c applyCtx, st applyState, w localApply, 
 	// A directory whose mode denies write still has to take this pull's writes and
 	// removals, so every existing parent on the way is writable until the end, then
 	// gets its mode back unless the merge records a new one.
-	unlocked := &writableDirs{modes: make(map[string]fs.FileMode)}
+	unlocked := &writableDirs{modes: make(map[string]fs.FileMode), journal: c.root}
 	defer func() { err = errors.Join(err, unlocked.restore()) }()
 	if err := unlockParents(c.root, w.touchedPaths(nil), unlocked); err != nil {
 		return w, err
@@ -527,6 +528,20 @@ func unlockParents(root string, paths []string, dirs *writableDirs) error {
 		}
 	}
 	return nil
+}
+
+// restoreUnlockedDirs puts back the modes .aqt/unlocked-dirs records, which a sync
+// killed while it held those directories writable left behind.
+func restoreUnlockedDirs(root string) error {
+	journal, err := loadMarker[map[string]fs.FileMode](root, unlockedDirsFile)
+	if err != nil || !journal.Present {
+		return err
+	}
+	dirs := &writableDirs{modes: make(map[string]fs.FileMode), journal: root}
+	for _, rel := range slices.Sorted(maps.Keys(journal.Payload)) {
+		dirs.remember(filepath.Join(root, filepath.FromSlash(rel)), journal.Payload[rel])
+	}
+	return dirs.restore()
 }
 
 // persistSyncState records what this pass established: the new base manifest, and the
