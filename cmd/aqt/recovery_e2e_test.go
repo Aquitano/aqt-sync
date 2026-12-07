@@ -109,7 +109,7 @@ func TestRecoveryKeyFailsWhenItCannotBeShown(t *testing.T) {
 	os.Stdout = stdout
 	t.Cleanup(func() { os.Stdout = orig })
 	withStdin(t, "correct horse battery staple\n")
-	if err := app.runRecoveryKey(); err == nil {
-		t.Fatal("recovery-key succeeded although the new key was never shown")
+	if err := app.runRecoveryKey(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("recovery-key = %v, want the failed write of the new key", err)
 	}
 }
