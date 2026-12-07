@@ -442,3 +442,24 @@ func TestUnlockedDirsReplayStopsAtSymlink(t *testing.T) {
 	assertDirMode(t, outside, "b", 0o755)
 	assertDirMode(t, root, ".", 0o750)
 }
+
+// A journaled directory whose parent a later pull replaced with a file is gone, not
+// an error: the replay must clear the journal rather than fail every sync after it.
+func TestUnlockedDirsReplayClearsAfterParentBecameFile(t *testing.T) {
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".aqt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMarker(root, unlockedDirsFile, map[string]os.FileMode{"a/b": os.ModeDir | 0o555}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a"), []byte("now a file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreUnlockedDirs(root); err != nil {
+		t.Fatalf("replay: %v", err)
+	}
+	if m, err := loadMarker[map[string]os.FileMode](root, unlockedDirsFile); err != nil || m.Present {
+		t.Fatalf("journal still present (%v) after the replay", err)
+	}
+}
