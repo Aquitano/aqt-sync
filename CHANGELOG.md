@@ -44,6 +44,10 @@ All notable changes to this project are documented in this file.
   routed /64 had a fresh bucket for every address it chose, login attempts included.
   IPv6 clients are now keyed by their /64.
 
+- **`aqt passphrase recovery-key` could exit 0 without showing the new key.** The
+  server replaces the old key before the new one is printed, so a failed write
+  (`> /mnt/usb/key.txt` on a full disk) left no working recovery key and no error.
+  The command now fails and says the old key no longer works.
 - **Behind a reverse proxy, one client could lock everyone out of login.** Rate
   limits keyed on the TCP peer, which is the proxy, so all clients shared one
   bucket. A peer listed in `AQT_TRUSTED_PROXIES` now has its clients keyed by the
