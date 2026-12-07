@@ -491,6 +491,11 @@ func (app *application) restoreInPlace(cl *client.Client, prof *identity.Profile
 		return err
 	}
 	defer release()
+	// A killed pull's journal describes the tree about to be swapped out. Settled after
+	// the swap, it would apply that tree's modes to the restored one.
+	if err := restoreUnlockedDirs(root); err != nil {
+		return err
+	}
 	// The marker turns a kill mid-swap from silent data loss into a refusal: a
 	// half-emptied root scans as mass deletion, and the next sync (or watch tick)
 	// would push those deletions fleet-wide. It covers only the swap — once the
