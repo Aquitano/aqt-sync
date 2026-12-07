@@ -504,9 +504,11 @@ func (app *application) applyLocalTree(c applyCtx, st applyState, w localApply, 
 	// The deletes above prune now-empty parents blind to the tracked set (RemoveFile
 	// and RemoveDir), so emptying a tracked directory takes the directory with it —
 	// and the next sync would read that as a local delete and push it fleet-wide.
-	// Recreate whatever the pruning took from the merged directory set.
+	// Recreate whatever the pruning took from the merged directory set. The base keeps
+	// the directories this device ignores, but one missing here was deleted by the user.
 	if len(earlyDeletes)+len(lateDeletes)+len(w.dirRemovals) > 0 {
-		if err := syncengine.EnsureDirs(c.root, dirsFrom(st.newBaseDirs)); err != nil {
+		repair := slices.DeleteFunc(dirsFrom(st.newBaseDirs), func(d syncengine.DirEntry) bool { return c.local.Ignored[d.Path] })
+		if err := syncengine.EnsureDirs(c.root, repair); err != nil {
 			return w, err
 		}
 	}
