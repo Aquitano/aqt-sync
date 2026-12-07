@@ -73,6 +73,10 @@ func mergeConflictBytes(base, local, remote []byte) (primary, copy []byte, merge
 // test can reach the boundary without allocating its way there.
 var maxMergedBytesHeld = 128 << 20
 
+// syncParents is syncengine.SyncParents, a variable so a test can see which directory
+// entries are made durable before the push.
+var syncParents = syncengine.SyncParents
+
 // resolveTextMerges materializes the three versions of each regular-file conflict,
 // combines clean non-overlapping edits, and seals the result for the pending PUT.
 // A missing base object, binary/oversized content, delete/modify pair, overlapping
@@ -626,7 +630,7 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 		mergedPaths[i] = resolution.path
 	}
 
-	if err := syncengine.SyncParents(c.root, work.touchedPaths(mergedPaths)); err != nil {
+	if err := syncParents(c.root, work.touchedPaths(mergedPaths)); err != nil {
 		return err
 	}
 	if err := app.persistSyncState(c, st, syncedVersion); err != nil {
