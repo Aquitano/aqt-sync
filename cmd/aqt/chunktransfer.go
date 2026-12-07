@@ -109,6 +109,9 @@ func batchByChunks(entries []syncengine.Entry, maxChunks int) [][]syncengine.Ent
 // link-holder paths can materialize entries through the public object endpoint
 // with the same worker pool the authed pack path uses.
 func runDownloadsFrom(get func(id string) ([]byte, error), root string, entries []syncengine.Entry, prog *progressBar) (map[string]int64, error) {
+	if err := refuseWindowsNames(entries, nil); err != nil {
+		return nil, err
+	}
 	// Landing these entries on a case-folding filesystem would silently collapse
 	// case-twins into one file; refuse before the first write.
 	if syncengine.CaseInsensitiveDir(root) {

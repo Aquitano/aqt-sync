@@ -221,12 +221,12 @@ func TestWindowsCaseSensitiveDirKeepsCaseTwins(t *testing.T) {
 func TestWindowsRefusesTrailingDotsAndSpaces(t *testing.T) {
 	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
 	for _, p := range []string{"notes.", "notes ", "dir./x", "dir /x"} {
-		if err := refuseCaseCollisions([]syncengine.Entry{{Path: p}}, nil); err == nil {
+		if err := refuseWindowsNames([]syncengine.Entry{{Path: p}}, nil); err == nil {
 			t.Errorf("%q was not refused", p)
 		}
 	}
 	for _, p := range []string{".hidden", "v1.2", " lead"} {
-		if err := refuseCaseCollisions([]syncengine.Entry{{Path: p}}, nil); err != nil {
+		if err := refuseWindowsNames([]syncengine.Entry{{Path: p}}, nil); err != nil {
 			t.Errorf("%q refused: %v", p, err)
 		}
 	}
@@ -237,12 +237,12 @@ func TestWindowsRefusesTrailingDotsAndSpaces(t *testing.T) {
 func TestWindowsRefusesDeviceNames(t *testing.T) {
 	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
 	for _, p := range []string{"CON", "nul.txt", "Lpt9.tar.gz", "com¹", "prn .md", "aux/x"} {
-		if err := refuseCaseCollisions([]syncengine.Entry{{Path: p}}, nil); err == nil {
+		if err := refuseWindowsNames([]syncengine.Entry{{Path: p}}, nil); err == nil {
 			t.Errorf("%q was not refused", p)
 		}
 	}
 	for _, p := range []string{"console", "com10", "nullable.txt", "con-fig", "x/lpt"} {
-		if err := refuseCaseCollisions([]syncengine.Entry{{Path: p}}, nil); err != nil {
+		if err := refuseWindowsNames([]syncengine.Entry{{Path: p}}, nil); err != nil {
 			t.Errorf("%q refused: %v", p, err)
 		}
 	}

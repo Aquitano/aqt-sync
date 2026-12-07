@@ -584,7 +584,7 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 	// must not land them locally. An inherited remote twin deliberately wedges the
 	// push too: renaming one member locally is the resolution, and the error says so.
 	foldFS := syncengine.CaseInsensitiveDir(c.root)
-	if (push && remoteChanged) || foldFS || windowsNames() {
+	if (push && remoteChanged) || foldFS {
 		if err := refuseCaseCollisions(manifestFrom(st.merged, 0).Entries, dirsFrom(st.mergedDirs)); err != nil {
 			return err
 		}
