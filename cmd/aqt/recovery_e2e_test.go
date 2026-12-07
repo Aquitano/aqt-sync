@@ -94,3 +94,22 @@ func TestRecoveryKeyRestoresForgottenPassphrase(t *testing.T) {
 		t.Fatalf("login with the new passphrase: %v", err)
 	}
 }
+
+// A new recovery key replaces the old one on the server first, so a key that never
+// reached the user must fail the command: exiting 0 would leave no working key.
+func TestRecoveryKeyFailsWhenItCannotBeShown(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	app.newE2E(t)
+	stdout, err := os.CreateTemp(t.TempDir(), "stdout")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = stdout.Close()
+	orig := os.Stdout
+	os.Stdout = stdout
+	t.Cleanup(func() { os.Stdout = orig })
+	withStdin(t, "correct horse battery staple\n")
+	if err := app.runRecoveryKey(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("recovery-key = %v, want the failed write of the new key", err)
+	}
+}

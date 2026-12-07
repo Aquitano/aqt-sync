@@ -632,7 +632,7 @@ func (app *application) createAccount(cl *client.Client, server, email, pass, in
 	fmt.Fprintf(os.Stderr, "signed up as %s · device %s · %s\n", email, resp.DeviceID, server)
 	if recovery {
 		if err := issueRecoveryKey(authed, rk, uk); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: no recovery key was made (%v); `aqt passphrase recovery-key` makes one\n", err)
+			fmt.Fprintf(os.Stderr, "warning: no usable recovery key was made (%v); `aqt passphrase recovery-key` makes one\n", err)
 		}
 	}
 	return nil
@@ -665,7 +665,9 @@ func issueRecoveryKey(cl *client.Client, rk crypto.MasterKey, uk crypto.UnlockKe
 		return err
 	}
 	fmt.Fprintln(os.Stderr, "\nYour recovery key is the only way back in if you forget your passphrase. Store it offline, away from this machine; it is shown once:")
-	fmt.Println(key.Encode())
+	if _, err := fmt.Println(key.Encode()); err != nil {
+		return fmt.Errorf("the server now holds a new recovery key that could not be shown, so any older key no longer works: %w", err)
+	}
 	fmt.Fprintln(os.Stderr, "`aqt login --recovery-key` uses it; `aqt passphrase recovery-key` replaces it.")
 	return nil
 }
