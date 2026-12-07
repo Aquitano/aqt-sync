@@ -252,8 +252,8 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 			"original contents back from the .aqt-backup-* directory beside this folder and then remove "+
 			".aqt/%s", torn.Payload.SnapshotID, torn.Payload.SnapshotID, restoreMarkerFile)
 	}
-	// Before the scan, which would read a temporary writable mode as a local change
-	// and push it to every device.
+	// This has to run before the scan, which would read a temporary writable mode as a
+	// local change and push it to every device.
 	if err := restoreUnlockedDirs(root); err != nil {
 		return err
 	}

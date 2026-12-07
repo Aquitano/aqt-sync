@@ -74,8 +74,8 @@ func mergeConflictBytes(base, local, remote []byte) (primary, copy []byte, merge
 // test can reach the boundary without allocating its way there.
 var maxMergedBytesHeld = 128 << 20
 
-// syncParents is syncengine.SyncParents, a variable so a test can see which directory
-// entries are made durable before the push.
+// syncParents is syncengine.SyncParents, a variable so a test can see which directories
+// a sync makes durable before the push.
 var syncParents = syncengine.SyncParents
 
 // resolveTextMerges materializes the three versions of each regular-file conflict,
@@ -332,8 +332,8 @@ func (app *application) materializeConflictCopies(c applyCtx, actions []syncengi
 	if cpErr != nil {
 		return cpErr
 	}
-	// The push that follows replaces the remote side, leaving the copy as this
-	// machine's only version of those bytes, so its entry must survive power loss.
+	// Once the push replaces the remote side, the copy is this machine's only version
+	// of those bytes, so its directory entry has to survive power loss first.
 	if err := syncParents(c.root, paths); err != nil {
 		return err
 	}
@@ -553,8 +553,8 @@ func unlockParents(root string, paths []string, dirs *writableDirs) error {
 	return nil
 }
 
-// restoreUnlockedDirs puts back the modes .aqt/unlocked-dirs records, which a sync
-// killed while it held those directories writable left behind.
+// restoreUnlockedDirs puts back the modes recorded in .aqt/unlocked-dirs. The record
+// exists only when a sync was killed while it held those directories writable.
 func restoreUnlockedDirs(root string) error {
 	journal, err := loadMarker[map[string]fs.FileMode](root, unlockedDirsFile)
 	if err != nil || !journal.Present {

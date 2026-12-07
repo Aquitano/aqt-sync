@@ -726,8 +726,8 @@ func mkdirLike(root, like, rel string, dirs *writableDirs) error {
 
 // writableDirs keeps parents writable until all writes into them finish, then
 // restores their original modes from children to parents, including when a write
-// fails. With journal set to a tracked root, the original modes are recorded in its
-// .aqt/unlocked-dirs before each change, and the record is dropped once all are back.
+// fails. With journal set to a tracked root, it records the original modes in that
+// root's .aqt/unlocked-dirs before each change and removes the record once all are back.
 type writableDirs struct {
 	modes   map[string]fs.FileMode
 	order   []string
