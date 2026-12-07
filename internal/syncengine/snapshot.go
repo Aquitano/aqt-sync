@@ -117,7 +117,7 @@ func (s *skipList) tolerate(rel, path string, err error) error {
 // walkFiles invokes fn for every tracked symlink and regular file under dir, and
 // onDir (when non-nil) for every tracked directory. Ignored paths and other special
 // files (devices, sockets, fifos) are skipped. It loads each directory's .aqtignore
-// as it descends (skipping ignored directories, whose .aqtignore is therefore never
+// into rules as it descends (skipping ignored directories, whose .aqtignore is never
 // consulted), so nested rules apply to their subtree. Symlinks are read with
 // Readlink — never followed — so a link into an ignored or out-of-tree location is
 // captured as its target. A junction or other reparse point (see linkLike) is
@@ -125,8 +125,7 @@ func (s *skipList) tolerate(rel, path string, err error) error {
 //
 // A path the walk cannot read is passed to skips rather than aborting the tree; only
 // the tracked root itself is fatal, since there would be no tree left to describe.
-func walkFiles(dir string, skips *skipList, fn func(fileNode) error, onDir func(rel string, info fs.FileInfo) error) error {
-	ig := newIgnore()
+func walkFiles(dir string, rules *ignoreRules, skips *skipList, fn func(fileNode) error, onDir func(rel string, info fs.FileInfo) error) error {
 	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
 		rel, err := filepath.Rel(dir, path)
 		if err != nil {
@@ -142,14 +141,12 @@ func walkFiles(dir string, skips *skipList, fn func(fileNode) error, onDir func(
 			return skips.tolerate(rel, path, walkErr)
 		}
 		if rel == "." {
-			ig.loadDir(dir, "")
 			return nil
 		}
 		if d.IsDir() {
-			if ig.Match(rel, true) {
+			if rules.at(rel).ignored {
 				return filepath.SkipDir
 			}
-			ig.loadDir(path, rel)
 			if onDir != nil {
 				info, err := d.Info()
 				if err != nil {
@@ -161,7 +158,7 @@ func walkFiles(dir string, skips *skipList, fn func(fileNode) error, onDir func(
 			}
 			return nil
 		}
-		if ig.Match(rel, false) {
+		if rules.ignores(rel, false) {
 			return nil
 		}
 		// Only paths that survive the ignore filter are sealed into the manifest, and
@@ -257,7 +254,8 @@ func ScanReusing(dir string, base *Manifest, rehash bool) (Manifest, error) {
 	}
 	var m Manifest
 	var skips skipList
-	err := walkFiles(dir, &skips, func(n fileNode) error {
+	rules := newIgnoreRules(dir)
+	err := walkFiles(dir, rules, &skips, func(n fileNode) error {
 		e := metaEntry(n)
 		if !n.symlink {
 			prev, inBase := reuse[n.rel]
@@ -285,7 +283,7 @@ func ScanReusing(dir string, base *Manifest, rehash bool) (Manifest, error) {
 	})
 	m.Skipped = skips.paths
 	keepUnreadable(&m, base)
-	keepIgnored(&m, base, dir)
+	keepIgnored(&m, base, rules)
 	keepUnsupportedLinks(&m, base, dir)
 	sortEntries(m.Entries)
 	sortDirs(m.Dirs)
@@ -329,13 +327,13 @@ func underPath(root, p string) bool {
 	return p == root || strings.HasPrefix(p, root+"/")
 }
 
-// keepIgnored re-adds base's record of every path the scan left out because the
-// .aqtignore rules under dir now exclude it, and lists those paths in m.Ignored. An
+// keepIgnored re-adds base's record of every path the scan left out because rules,
+// the ones the walk applied, exclude it, and lists those paths in m.Ignored. An
 // ignore rule stops syncing a path; reading its absence as a local delete would remove
 // it from the server and from every other device. A base path is not kept when the
 // scan recorded something at that path, or a file or symlink above it, because the
 // merged tree cannot hold both.
-func keepIgnored(m *Manifest, base *Manifest, dir string) {
+func keepIgnored(m *Manifest, base *Manifest, rules *ignoreRules) {
 	if base == nil {
 		return
 	}
@@ -357,7 +355,6 @@ func keepIgnored(m *Manifest, base *Manifest, dir string) {
 		}
 		return true
 	}
-	rules := newIgnoreRules(dir)
 	keep := func(p string, isDir bool) bool {
 		if !free(p) || !rules.ignores(p, isDir) {
 			return false
@@ -381,8 +378,9 @@ func keepIgnored(m *Manifest, base *Manifest, dir string) {
 }
 
 // ignoreRules answers whether the .aqtignore files under root exclude a path,
-// including a path that no longer exists. It reads each directory's rules once and
-// applies them as walkFiles does. A directory that does not exist adds no rules.
+// including a path that no longer exists. It reads each directory's rules once, so a
+// walk and a later question about a path that walk left out get the same answer even
+// when an .aqtignore changes in between. A directory that does not exist adds no rules.
 type ignoreRules struct {
 	root string
 	dirs map[string]dirRules
@@ -464,7 +462,7 @@ func unsupportedBaseLinks(m *Manifest, base *Manifest, dir string) []Entry {
 func ListPaths(dir string) ([]string, error) {
 	var paths []string
 	var skips skipList
-	err := walkFiles(dir, &skips, func(n fileNode) error {
+	err := walkFiles(dir, newIgnoreRules(dir), &skips, func(n fileNode) error {
 		paths = append(paths, n.rel)
 		return nil
 	}, nil)
@@ -542,7 +540,7 @@ func special(mode fs.FileMode) bool {
 func Fingerprint(dir string) (string, error) {
 	h := sha256.New()
 	var skips skipList
-	err := walkFiles(dir, &skips, func(n fileNode) error {
+	err := walkFiles(dir, newIgnoreRules(dir), &skips, func(n fileNode) error {
 		if n.symlink {
 			fmt.Fprintf(h, "L\x00%s\x00%s\n", n.rel, n.target)
 			return nil
@@ -582,8 +580,8 @@ func Take(dir string, conv crypto.ConvergenceKey, chunker ChunkSelector, base *M
 	}
 	var m Manifest
 	var skips skipList
-
-	err := walkFiles(dir, &skips, func(n fileNode) error {
+	rules := newIgnoreRules(dir)
+	err := walkFiles(dir, rules, &skips, func(n fileNode) error {
 		if n.symlink {
 			e := metaEntry(n)
 			if prev, ok := reuse[n.rel]; ok && prev.Hash == e.Hash {
@@ -608,7 +606,7 @@ func Take(dir string, conv crypto.ConvergenceKey, chunker ChunkSelector, base *M
 	}
 	m.Skipped = skips.paths
 	keepUnreadable(&m, base)
-	keepIgnored(&m, base, dir)
+	keepIgnored(&m, base, rules)
 	keepUnsupportedLinks(&m, base, dir)
 	sortEntries(m.Entries)
 	sortDirs(m.Dirs)
