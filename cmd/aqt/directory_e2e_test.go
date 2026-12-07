@@ -430,7 +430,7 @@ func TestUnlockedDirsReplayStopsAtSymlink(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, ".aqt"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeMarker(root, unlockedDirsFile, map[string]os.FileMode{"a/b": os.ModeDir | 0o555}); err != nil {
+	if err := writeMarker(root, unlockedDirsFile, map[string]os.FileMode{"a/b": os.ModeDir | 0o555, ".": os.ModeDir | 0o750}); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, filepath.Join(root, "a")); err != nil {
@@ -440,4 +440,5 @@ func TestUnlockedDirsReplayStopsAtSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDirMode(t, outside, "b", 0o755)
+	assertDirMode(t, root, ".", 0o750)
 }

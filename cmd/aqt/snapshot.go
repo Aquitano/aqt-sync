@@ -767,6 +767,22 @@ func (d *writableDirs) saveJournal() error {
 	return writeMarker(d.journal, unlockedDirsFile, rel)
 }
 
+// underRealDirs reports whether every directory between root and path is a real
+// directory, so a chmod of path cannot follow a symlink out of root. unlockParents
+// never unlocks below a symlink, so a recorded path under one has been replaced since.
+func underRealDirs(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel != "." && !filepath.IsLocal(rel) {
+		return false
+	}
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
+		if fi, err := os.Lstat(filepath.Join(root, dir)); err != nil || !fi.IsDir() {
+			return false
+		}
+	}
+	return true
+}
+
 // keep drops path from the restore, for a directory whose mode has since been set
 // deliberately.
 func (d *writableDirs) keep(path string) {
@@ -778,7 +794,7 @@ func (d *writableDirs) restore() error {
 	for i := len(d.order) - 1; i >= 0; i-- {
 		path := d.order[i]
 		mode, ok := d.modes[path]
-		if !ok {
+		if !ok || d.journal != "" && !underRealDirs(d.journal, path) {
 			continue
 		}
 		if fi, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) || err == nil && !fi.IsDir() {
