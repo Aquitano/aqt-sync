@@ -108,6 +108,114 @@ func TestWindowsRefusesTrailingDotRename(t *testing.T) {
 	assertAbsent(t, replica, "notes")
 }
 
+// On Windows a remote notes. resolves to a local directory notes, and one holding
+// ignored files turns the download into a conflict. Copy mode then resolved it
+// local-wins before any name check: it wrote a copy and deleted notes. from the
+// server. Linux cannot alias the two names, so the ignored directory here is
+// created under the name Windows resolves notes. to.
+func TestWindowsRefusesTrailingDotBeforeConflictCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Linux device here must create notes., which Windows cannot")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	dir := t.TempDir()
+	h.init(dir)
+	h.sync(dir)
+	replica := t.TempDir()
+	h.clone(h.folderID(dir), replica)
+	writeTree(t, replica, ".aqtignore", "notes./\n")
+	writeTree(t, replica, "notes./cache", "ignored")
+	h.sync(replica)
+
+	writeTree(t, dir, "notes.", "linux")
+	h.sync(dir)
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	err := app.runSync(replica, syncOptions{conflicts: "copy"})
+	if err == nil || !strings.Contains(err.Error(), "notes.") {
+		t.Fatalf("Windows sync of a remote notes. beside an ignored directory: %v", err)
+	}
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "")
+	h.sync(dir)
+	if got := readTree(t, dir, "notes."); got != "linux" {
+		t.Fatalf("notes. = %q on the server after the refused sync", got)
+	}
+}
+
+// Every Windows clone must refuse notes., not only one into a case-folding
+// directory: a per-directory case-sensitive folder still lands it as notes.
+func TestWindowsCloneRefusesTrailingDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Linux device here must create notes., which Windows cannot")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	dir := t.TempDir()
+	h.init(dir)
+	writeTree(t, dir, "notes.", "linux")
+	h.sync(dir)
+	id := h.folderID(dir)
+	link := app.shareFolder(t, id, "", linkPolicy{})
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	for _, tc := range []struct{ name, ref string }{{"owner clone", id}, {"shared clone", link}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "clone")
+			err := app.runClone(tc.ref, dest, false, "")
+			if err == nil || !strings.Contains(err.Error(), "notes.") {
+				t.Fatalf("Windows clone of notes.: %v", err)
+			}
+			if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+				t.Fatalf("refused clone left a destination: %v", err)
+			}
+		})
+	}
+}
+
+// A case-sensitive Windows directory stores Notes.md beside notes.md, so Windows
+// names alone must not refuse case twins there.
+func TestWindowsCaseSensitiveDirKeepsCaseTwins(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	requireCaseSensitiveFS(t)
+	h := app.newE2E(t)
+	cl, prof, err := app.authedClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk, err := app.unlockMaster(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mk.Wipe()
+	ck, err := crypto.GenerateContentKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ck.Wipe()
+	conv := crypto.DeriveConvergenceKey(mk)
+	defer conv.Wipe()
+	twin := func(p, content string) syncengine.Entry {
+		return syncengine.Entry{Path: p, Mode: 0o644, Size: int64(len(content)), Hash: contentHash(content), Inline: []byte(content)}
+	}
+	m := syncengine.Manifest{Version: syncengine.TreeManifestVersion, Entries: []syncengine.Entry{
+		twin("Notes.md", "upper"), twin("notes.md", "lower"),
+	}}
+	res, err := app.createFolder(cl, conv, m, ck, mk, "case-twins")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	replica := t.TempDir()
+	h.clone(res.ID, replica)
+	h.sync(replica)
+	if got := readTree(t, replica, "Notes.md") + readTree(t, replica, "notes.md"); got != "upperlower" {
+		t.Fatalf("case twins after a Windows sync = %q", got)
+	}
+}
+
 // A single remote notes. would land as notes on Windows, and that device's next
 // scan would push the rename to every other device.
 func TestWindowsRefusesTrailingDotsAndSpaces(t *testing.T) {
