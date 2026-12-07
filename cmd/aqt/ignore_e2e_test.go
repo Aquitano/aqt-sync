@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -141,4 +142,29 @@ func TestDeletedIgnoredDirStaysDeletedAcrossPulls(t *testing.T) {
 	h.sync(b)
 	h.sync(a)
 	assertAbsent(t, a, "media")
+}
+
+// Status lists what a sync would pull. A sync never pulls a path this device ignores,
+// so remote edits and deletes of one are not incoming.
+func TestStatusLeavesIgnoredPathsOutOfIncoming(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	a := t.TempDir()
+	h.init(a)
+	writeTree(t, a, "edited.env", "v1")
+	writeTree(t, a, "deleted.env", "v1")
+	writeTree(t, a, "notes.txt", "v1")
+	h.sync(a)
+	b := t.TempDir()
+	h.clone(h.folderID(a), b)
+	writeTree(t, b, "edited.env", "B's edit")
+	removeTree(t, b, "deleted.env")
+	writeTree(t, b, "notes.txt", "B's edit")
+	h.sync(b)
+
+	writeTree(t, a, ".aqtignore", "*.env\n")
+	out := captureStdout(t, func() { app.mustStatus(t, a) })
+	if !strings.Contains(out, "incoming: 1 to pull (1 modified)") || strings.Contains(out, "edited.env") || strings.Contains(out, "deleted.env") {
+		t.Fatalf("incoming status should list only notes.txt, got:\n%s", out)
+	}
 }
