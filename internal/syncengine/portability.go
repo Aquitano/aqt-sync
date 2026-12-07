@@ -66,24 +66,51 @@ func CaseCollisions(entries []Entry, dirs []DirEntry) [][]string {
 	return groups
 }
 
-// BackslashPaths returns the manifest paths containing a backslash, sorted. Windows
-// reads one as a path separator, so a\b would land there as file b in directory a
-// and the next scan would delete a\b everywhere.
-func BackslashPaths(entries []Entry, dirs []DirEntry) []string {
+// WindowsUnsafePaths returns the manifest paths Windows cannot store as given,
+// sorted. Windows reads a backslash as a path separator (a\b lands as b in
+// directory a), drops each name's trailing dots and spaces (notes. lands as notes),
+// and opens a device instead of a file for a reserved name (CON, nul.txt). The next
+// scan of such a tree would push the difference as a rename or delete everywhere.
+func WindowsUnsafePaths(entries []Entry, dirs []DirEntry) []string {
 	var out []string
 	for _, e := range entries {
-		if strings.ContainsRune(e.Path, '\\') {
+		if windowsUnsafe(e.Path) {
 			out = append(out, e.Path)
 		}
 	}
 	for _, d := range dirs {
-		if strings.ContainsRune(d.Path, '\\') {
+		if windowsUnsafe(d.Path) {
 			out = append(out, d.Path)
 		}
 	}
 	sort.Strings(out)
 	return out
 }
+
+func windowsUnsafe(p string) bool {
+	if strings.ContainsRune(p, '\\') {
+		return true
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		stem, _, _ := strings.Cut(seg, ".")
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") ||
+			windowsDevices[strings.ToUpper(strings.TrimRight(stem, " "))] {
+			return true
+		}
+	}
+	return false
+}
+
+// windowsDevices are the names Win32 maps to a device in every directory, as Go's
+// own reserved-name check lists them. Windows 11 stopped reserving them with an
+// extension (nul.txt), but Windows 10 still does, so the extension is ignored.
+var windowsDevices = func() map[string]bool {
+	m := map[string]bool{"CON": true, "PRN": true, "AUX": true, "NUL": true, "CONIN$": true, "CONOUT$": true}
+	for n := range strings.SplitSeq("123456789¹²³", "") {
+		m["COM"+n], m["LPT"+n] = true, true
+	}
+	return m
+}()
 
 // CaseInsensitiveDir reports whether the filesystem at dir folds case, probed by
 // creating a temp file and looking it up under a different case. A probe that

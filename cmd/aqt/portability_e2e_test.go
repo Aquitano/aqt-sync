@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -56,6 +57,227 @@ func TestDownloadsRefuseCaseTwinsOnFoldingFS(t *testing.T) {
 	_, err := runDownloadsFrom(func(string) ([]byte, error) { return nil, nil }, t.TempDir(), entries, nil)
 	if err == nil || !strings.Contains(err.Error(), "case-colliding") {
 		t.Fatalf("materializing case twins on a folding filesystem: %v", err)
+	}
+}
+
+// Win32 drops trailing dots and spaces, so notes. is notes on Windows. A rename to
+// notes. from Linux reached a Windows device as a download of notes. plus a delete
+// of notes: the download landed on notes, the delete removed it, and the next sync
+// pushed that loss everywhere. The Windows device must refuse and keep the file.
+func TestWindowsRefusesTrailingDotRename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Linux device here must create notes., which Windows cannot")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	windows := func(on string) {
+		t.Setenv("AQT_TEST_WINDOWS_NAMES", on)
+	}
+	dir := t.TempDir()
+	h.init(dir)
+	writeTree(t, dir, "notes", "keep")
+	h.sync(dir)
+	replica := t.TempDir()
+	h.clone(h.folderID(dir), replica)
+
+	if err := os.Rename(filepath.Join(dir, "notes"), filepath.Join(dir, "notes.")); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(dir)
+
+	windows("1")
+	err := app.runSync(replica, syncOptions{})
+	if err == nil || !strings.Contains(err.Error(), "notes.") {
+		t.Fatalf("Windows sync of a rename to notes.: %v", err)
+	}
+	if got := readTree(t, replica, "notes"); got != "keep" {
+		t.Fatalf("notes = %q after the refused sync", got)
+	}
+
+	// A name Windows can hold lets the refused device sync clean.
+	windows("")
+	if err := os.Rename(filepath.Join(dir, "notes."), filepath.Join(dir, "notes.md")); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(dir)
+	windows("1")
+	h.sync(replica)
+	if got := readTree(t, replica, "notes.md"); got != "keep" {
+		t.Fatalf("notes.md = %q after resolution", got)
+	}
+	assertAbsent(t, replica, "notes")
+}
+
+// On Windows a remote notes. resolves to a local directory notes, and one holding
+// ignored files turns the download into a conflict. Copy mode then resolved it
+// local-wins before any name check: it wrote a copy and deleted notes. from the
+// server. Linux cannot alias the two names, so the ignored directory here takes the
+// literal remote name notes. to produce the same clash.
+func TestWindowsRefusesTrailingDotBeforeConflictCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Linux device here must create notes., which Windows cannot")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	dir := t.TempDir()
+	h.init(dir)
+	h.sync(dir)
+	replica := t.TempDir()
+	h.clone(h.folderID(dir), replica)
+	writeTree(t, replica, ".aqtignore", "notes./\n")
+	writeTree(t, replica, "notes./cache", "ignored")
+	h.sync(replica)
+
+	writeTree(t, dir, "notes.", "linux")
+	h.sync(dir)
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	err := app.runSync(replica, syncOptions{conflicts: "copy"})
+	if err == nil || !strings.Contains(err.Error(), "notes.") {
+		t.Fatalf("Windows sync of a remote notes. beside an ignored directory: %v", err)
+	}
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "")
+	h.sync(dir)
+	if got := readTree(t, dir, "notes."); got != "linux" {
+		t.Fatalf("notes. = %q on the server after the refused sync", got)
+	}
+}
+
+// Windows 11 stores nul.txt as a plain file, so a Windows scan can hold one. Once
+// pushed, every Windows device would refuse the remote tree, this one included,
+// and a local rename could no longer reach the server to clear it.
+func TestWindowsRefusesUnsafeLocalName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 10 opens the NUL device for nul.txt, so the file cannot be created here")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	dir := t.TempDir()
+	h.init(dir)
+	h.sync(dir)
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	writeTree(t, dir, "nul.txt", "win11")
+	err := app.runSync(dir, syncOptions{})
+	if err == nil || !strings.Contains(err.Error(), "nul.txt") {
+		t.Fatalf("Windows sync of a local nul.txt: %v", err)
+	}
+	if err := os.Rename(filepath.Join(dir, "nul.txt"), filepath.Join(dir, "null.txt")); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(dir)
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "")
+	replica := t.TempDir()
+	h.clone(h.folderID(dir), replica)
+	if got := readTree(t, replica, "null.txt"); got != "win11" {
+		t.Fatalf("null.txt = %q after the rename", got)
+	}
+	assertAbsent(t, replica, "nul.txt")
+}
+
+// Every Windows clone must refuse notes., not only one into a case-folding
+// directory: a per-directory case-sensitive folder still lands it as notes.
+func TestWindowsCloneRefusesTrailingDot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Linux device here must create notes., which Windows cannot")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	dir := t.TempDir()
+	h.init(dir)
+	writeTree(t, dir, "notes.", "linux")
+	h.sync(dir)
+	id := h.folderID(dir)
+	link := app.shareFolder(t, id, "", linkPolicy{})
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	for _, tc := range []struct{ name, ref string }{{"owner clone", id}, {"shared clone", link}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "clone")
+			err := app.runClone(tc.ref, dest, false, "")
+			if err == nil || !strings.Contains(err.Error(), "notes.") {
+				t.Fatalf("Windows clone of notes.: %v", err)
+			}
+			if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+				t.Fatalf("refused clone left a destination: %v", err)
+			}
+		})
+	}
+}
+
+// A case-sensitive Windows directory stores Notes.md beside notes.md, so Windows
+// names alone must not refuse case twins there.
+func TestWindowsCaseSensitiveDirKeepsCaseTwins(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	requireCaseSensitiveFS(t)
+	h := app.newE2E(t)
+	cl, prof, err := app.authedClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk, err := app.unlockMaster(prof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mk.Wipe()
+	ck, err := crypto.GenerateContentKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ck.Wipe()
+	conv := crypto.DeriveConvergenceKey(mk)
+	defer conv.Wipe()
+	twin := func(p, content string) syncengine.Entry {
+		return syncengine.Entry{Path: p, Mode: 0o644, Size: int64(len(content)), Hash: contentHash(content), Inline: []byte(content)}
+	}
+	m := syncengine.Manifest{Version: syncengine.TreeManifestVersion, Entries: []syncengine.Entry{
+		twin("Notes.md", "upper"), twin("notes.md", "lower"),
+	}}
+	res, err := app.createFolder(cl, conv, m, ck, mk, "case-twins")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	replica := t.TempDir()
+	h.clone(res.ID, replica)
+	h.sync(replica)
+	if got := readTree(t, replica, "Notes.md") + readTree(t, replica, "notes.md"); got != "upperlower" {
+		t.Fatalf("case twins after a Windows sync = %q", got)
+	}
+}
+
+// A single remote notes. would land as notes on Windows, and that device's next
+// scan would push the rename to every other device.
+func TestWindowsRefusesTrailingDotsAndSpaces(t *testing.T) {
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	for _, p := range []string{"notes.", "notes ", "dir./x", "dir /x"} {
+		if err := refuseWindowsNames([]syncengine.Entry{{Path: p}}, nil); err == nil {
+			t.Errorf("%q was not refused", p)
+		}
+	}
+	for _, p := range []string{".hidden", "v1.2", " lead"} {
+		if err := refuseWindowsNames([]syncengine.Entry{{Path: p}}, nil); err != nil {
+			t.Errorf("%q refused: %v", p, err)
+		}
+	}
+}
+
+// Win32 maps CON, NUL, COM1 and the like to devices, with or without an extension
+// on Windows 10, so a file by that name never lands in the folder.
+func TestWindowsRefusesDeviceNames(t *testing.T) {
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	for _, p := range []string{"CON", "nul.txt", "Lpt9.tar.gz", "com¹", "prn .md", "aux/x"} {
+		if err := refuseWindowsNames([]syncengine.Entry{{Path: p}}, nil); err == nil {
+			t.Errorf("%q was not refused", p)
+		}
+	}
+	for _, p := range []string{"console", "com10", "nullable.txt", "con-fig", "x/lpt"} {
+		if err := refuseWindowsNames([]syncengine.Entry{{Path: p}}, nil); err != nil {
+			t.Errorf("%q refused: %v", p, err)
+		}
 	}
 }
 

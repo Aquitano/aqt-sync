@@ -73,21 +73,32 @@ func warnSkipped(skipped []syncengine.SkippedPath) {
 	}
 }
 
+// refuseWindowsNames fails an operation on a Windows device whose tree holds names
+// Windows cannot store as given (syncengine.WindowsUnsafePaths), in every directory
+// whether or not it folds case. Each would land under a different path or none, so
+// callers run it on a tree before anything plans against it or writes it. Conflict
+// handling can drop a name from the merged tree, so checking that tree is too late.
+// AQT_TEST_WINDOWS_NAMES=1 turns it on off Windows, so tests can exercise it.
+func refuseWindowsNames(entries []syncengine.Entry, dirs []syncengine.DirEntry) error {
+	if runtime.GOOS != "windows" && os.Getenv("AQT_TEST_WINDOWS_NAMES") != "1" {
+		return nil
+	}
+	bad := syncengine.WindowsUnsafePaths(entries, dirs)
+	if len(bad) == 0 {
+		return nil
+	}
+	return fmt.Errorf("refusing to sync %d path(s) Windows cannot store as given (first: %q): a backslash, a trailing dot or space, or a device name such as CON or nul.txt would land under a different path or none, and the next sync would rename or delete it everywhere; rename them on the device that created them",
+		len(bad), bad[0])
+}
+
 // refuseCaseCollisions fails an operation whose manifest holds paths that differ
 // only by case, Unicode normalization, or trailing dots and spaces. Materializing
 // them on a case-insensitive filesystem (the macOS and Windows defaults) collapses
 // them into one file, last writer wins, and the next sync uploads the survivor's
 // bytes under both names — so the collision destroys both copies on the server,
 // silently. Push refuses regardless of the local filesystem: creating such a tree
-// remotely arms the same trap for every other device. On Windows it also refuses
-// paths containing a backslash, which would land under a different path.
+// remotely arms the same trap for every other device.
 func refuseCaseCollisions(entries []syncengine.Entry, dirs []syncengine.DirEntry) error {
-	if runtime.GOOS == "windows" {
-		if bad := syncengine.BackslashPaths(entries, dirs); len(bad) > 0 {
-			return fmt.Errorf("refusing to sync %d path(s) containing a backslash (first: %s): Windows reads it as a path separator and would write each under a different path; rename them on another device",
-				len(bad), bad[0])
-		}
-	}
 	groups := syncengine.CaseCollisions(entries, dirs)
 	if len(groups) == 0 {
 		return nil
@@ -306,6 +317,9 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 		prog.finish(true)
 		warnSkipped(local.Skipped)
 	}
+	if err := refuseWindowsNames(local.Entries, local.Dirs); err != nil {
+		return err
+	}
 
 	// Seal the base tree's node ciphertexts once, up front, and reuse them across every
 	// reconcile attempt. This is the base-serving map the reuse read consults so an
@@ -362,6 +376,9 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 		}
 		if err != nil {
 			return fmt.Errorf("decrypt remote manifest: %w", err)
+		}
+		if err := refuseWindowsNames(remote.Entries, remote.Dirs); err != nil {
+			return err
 		}
 		// With no trusted base, reconcile from scratch: one-sided differences are
 		// ambiguous and become conflicts to review rather than silent adds/deletes.

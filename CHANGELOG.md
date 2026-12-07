@@ -104,6 +104,13 @@ All notable changes to this project are documented in this file.
   are now refused like case collisions. A Windows device also refuses names
   containing a backslash, which it would otherwise write as nested paths.
 
+- Renaming `notes` to `notes.` on Linux deleted the file on a Windows device, and
+  that device's next sync deleted it everywhere. A lone `notes.` or `notes ` landed
+  as `notes` there, and the next sync renamed it on every device. `CON`, `NUL` and
+  the other device names open a device rather than a file on Windows, and so does
+  `nul.txt` on Windows 10. A Windows device now refuses a tree holding any of these
+  names, as it does a backslash, and names the first one to rename.
+
 - A pull into a read-only directory no longer fails on every sync. The directory is
   writable for the pass, then gets its old mode back or the one the remote set.
 - A remote file replacing a local directory that holds ignored content (`.git/`,

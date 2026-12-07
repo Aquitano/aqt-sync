@@ -337,8 +337,10 @@ or clone onto a case-insensitive filesystem refuses such a tree by name before
 writing anything. A rename that changes only case or normalization is applied there
 as a rename, not as a download plus a delete of the same file. A directory junction is
 not followed: a scan skips it with a warning and keeps its last-synced contents,
-and a pull refuses to write through it. A Windows device also refuses a tree with a
-backslash in a name, which it would write under a different path.
+and a pull refuses to write through it. A Windows device also refuses a tree holding
+a name it cannot store as given: one with a backslash, one ending in a dot or space
+(`notes.` lands as `notes`), or a device name (`CON`, `nul.txt`). The file would land
+under another path or not at all, and the next sync would push that everywhere.
 
 **One prologue.** Every sync enters through `syncSession`: it loads `state.json`
 and the last-synced base, refuses a missing base unless `--reconcile`, and acquires
