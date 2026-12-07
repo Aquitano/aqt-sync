@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -103,6 +104,9 @@ func (s *Store) openBlob(id string, nonce []byte) (*os.File, error) {
 // os.Root's implementation rather than its documented contract, so
 // TestBlobSupersededMidDownloadIsRemoved pins it on Windows.
 func openShared(path string) (*os.File, error) {
+	if runtime.GOOS != "windows" {
+		return os.Open(path)
+	}
 	return os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 }
 
