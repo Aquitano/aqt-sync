@@ -111,8 +111,8 @@ func TestWindowsRefusesTrailingDotRename(t *testing.T) {
 // On Windows a remote notes. resolves to a local directory notes, and one holding
 // ignored files turns the download into a conflict. Copy mode then resolved it
 // local-wins before any name check: it wrote a copy and deleted notes. from the
-// server. Linux cannot alias the two names, so the ignored directory here is
-// created under the name Windows resolves notes. to.
+// server. Linux cannot alias the two names, so the ignored directory here takes the
+// literal remote name notes. to produce the same clash.
 func TestWindowsRefusesTrailingDotBeforeConflictCopy(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the Linux device here must create notes., which Windows cannot")
