@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -402,6 +403,48 @@ func TestStreamedResourceDownloadMatchesBufferedEncoding(t *testing.T) {
 	}
 	if got := rec.Header().Get("Content-Length"); got != fmt.Sprint(len(want)) {
 		t.Fatalf("Content-Length = %q, want %d", got, len(want))
+	}
+}
+
+// The JSON download streams the blob from disk too; it must parse to the same object
+// the buffered json.Marshal did, and advertise its full length up front.
+func TestStreamedResourceJSONMatchesBufferedEncoding(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	token, mk := h.signup("streamed-json@example.com", "passphrase for streaming json")
+	put, code := h.putSized(token, mk, "", 1<<20)
+	if code != http.StatusCreated {
+		t.Fatalf("put = %d, want 201", code)
+	}
+	owner, err := h.store.OwnerByToken(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.store.GetResource(put.ID, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffered, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := h.raw(http.MethodGet, "/v1/resources/"+put.ID, token, map[string]string{"Accept": "application/json"}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get = %d, want 200", rec.Code)
+	}
+	var got, want any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("streamed body does not parse: %v", err)
+	}
+	if err := json.Unmarshal(buffered, &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("streamed JSON parses to a different object than the buffered encoding")
+	}
+	if length := rec.Header().Get("Content-Length"); length != fmt.Sprint(rec.Body.Len()) {
+		t.Fatalf("Content-Length = %q, want %d", length, rec.Body.Len())
 	}
 }
 

@@ -3,8 +3,10 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1090,14 +1092,6 @@ func (s *Server) handleGetResource(c *gin.Context) {
 		abortUpgradeRequired(c, need, capability)
 		return
 	}
-	// encoding/json base64s the ciphertext inside one marshalled value, so this form
-	// cannot stream; it stays buffered, bounded by maxResourceBody and the limiter.
-	if format != resourceEnvelope {
-		if res.Blob.Ciphertext, err = readBlobFile(blob); err != nil {
-			abort(c, http.StatusInternalServerError, "fetch failed")
-			return
-		}
-	}
 	// Everything that could refuse this read has passed, so the permit is spent now.
 	// This is also what enforces exhaustion: an already-spent link answers 410 here.
 	if countRead {
@@ -1114,8 +1108,52 @@ func (s *Server) handleGetResource(c *gin.Context) {
 		streamResourceDownload(c, res, blob)
 		return
 	}
+	streamResourceJSON(c, res, blob)
+}
+
+// resourceJSONHead is a GetResourceResponse whose blob carries only its nonce.
+// encoding/json prefers this Blob to the embedded one because it is shallower, and
+// writes it last because it follows the embedding. The encoding therefore ends with
+// the braces that close the blob and the response.
+type resourceJSONHead struct {
+	api.GetResourceResponse
+	Blob struct {
+		Nonce []byte `json:"nonce"`
+	} `json:"blob"`
+}
+
+// streamResourceJSON writes the object c.JSON would, with the blob moved to the end
+// and its ciphertext base64-encoded straight from blob, so a slow reader pins a file
+// descriptor rather than the whole blob and its base64 copy.
+func streamResourceJSON(c *gin.Context, res api.GetResourceResponse, blob *os.File) {
+	info, err := blob.Stat()
+	if err != nil {
+		abort(c, http.StatusInternalServerError, "fetch failed")
+		return
+	}
+	head := resourceJSONHead{GetResourceResponse: res}
+	head.Blob.Nonce = res.Blob.Nonce
+	encoded, err := json.Marshal(head)
+	if err != nil {
+		abort(c, http.StatusInternalServerError, "encode failed")
+		return
+	}
+	prefix := append(bytes.TrimSuffix(encoded, []byte("}}")), `,"ciphertext":"`...)
+	const suffix = `"}}`
 	c.Header("Content-Type", api.ResourceJSONMediaType)
-	c.JSON(http.StatusOK, res)
+	c.Header("Content-Length", strconv.Itoa(len(prefix)+base64.StdEncoding.EncodedLen(int(info.Size()))+len(suffix)))
+	c.Status(http.StatusOK)
+	// The encoder writes 1 KiB at a time, and net/http sends every 4 KiB to the socket.
+	// Without this buffer a 5 MiB read took about 1,700 write syscalls and three times
+	// as long.
+	out := bufio.NewWriterSize(c.Writer, 32<<10)
+	_, _ = out.Write(prefix)
+	ciphertext := base64.NewEncoder(base64.StdEncoding, out)
+	if _, err := io.Copy(ciphertext, blob); err != nil || ciphertext.Close() != nil {
+		return
+	}
+	_, _ = out.WriteString(suffix)
+	_ = out.Flush()
 }
 
 // streamResourceDownload writes the envelope header, then copies the ciphertext
