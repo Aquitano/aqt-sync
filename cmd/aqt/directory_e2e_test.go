@@ -414,3 +414,30 @@ func TestUnlockParentsStopsAtSymlink(t *testing.T) {
 	}
 	assertDirMode(t, outside, "sub", 0o555)
 }
+
+// A journal left by a killed pull is replayed later, after the user may have
+// replaced a recorded directory's parent with a symlink. The replay must not
+// follow it out of the root.
+func TestUnlockedDirsReplayStopsAtSymlink(t *testing.T) {
+	if !supportsPOSIXPermissions {
+		t.Skip("POSIX directory write permissions are not enforced on Windows")
+	}
+	outside := t.TempDir()
+	if err := os.Mkdir(filepath.Join(outside, "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.Mkdir(filepath.Join(root, ".aqt"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeMarker(root, unlockedDirsFile, map[string]os.FileMode{"a/b": os.ModeDir | 0o555}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "a")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	if err := restoreUnlockedDirs(root); err != nil {
+		t.Fatal(err)
+	}
+	assertDirMode(t, outside, "b", 0o755)
+}
