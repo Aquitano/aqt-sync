@@ -297,7 +297,7 @@ func dropVanished[T any](recorded, local, remote map[string]T) {
 // disk even if the push dies mid-apply. The primary path is resolved local-wins by the
 // classifier. Copies land at fresh, collision-checked paths, so they never overwrite
 // anything and skip the download drift guard.
-func (app *application) materializeConflictCopies(c applyCtx, actions []syncengine.Action, mergeFallback map[string]bool, remoteByPath map[string]syncengine.Entry) error {
+func (app *application) materializeConflictCopies(c applyCtx, actions []syncengine.Action, mergeFallback map[string]bool, remoteByPath map[string]syncengine.Entry) (err error) {
 	if c.mode != conflictCopy && c.mode != conflictMerge {
 		return nil
 	}
@@ -315,6 +315,15 @@ func (app *application) materializeConflictCopies(c applyCtx, actions []syncengi
 		return nil
 	}
 	entries := copyEntries(copies)
+	paths := make([]string, len(entries))
+	for i, e := range entries {
+		paths[i] = e.Path
+	}
+	unlocked := &writableDirs{modes: make(map[string]fs.FileMode), journal: c.root}
+	defer func() { err = errors.Join(err, unlocked.restore()) }()
+	if err := unlockParents(c.root, paths, unlocked); err != nil {
+		return err
+	}
 	cpProg := app.newProgressBar("writing conflict copies", entriesBytes(entries))
 	// A conflict copy lands at a fresh untracked path, so it has no base entry to
 	// stamp an mtime on; the next scan picks it up as a local add.
@@ -366,6 +375,15 @@ func (app *application) pushMergedManifest(c applyCtx, st applyState) (int, erro
 // conflict, its base record is left at the pre-merge entry, and the next sync re-plans
 // it against the committed merge.
 func landCleanMerges(c applyCtx, merges []cleanMerge, newBase map[string]syncengine.Entry) (landed []cleanMerge, conflicts []string, err error) {
+	paths := make([]string, len(merges))
+	for i, resolution := range merges {
+		paths[i] = resolution.path
+	}
+	unlocked := &writableDirs{modes: make(map[string]fs.FileMode), journal: c.root}
+	defer func() { err = errors.Join(err, unlocked.restore()) }()
+	if err := unlockParents(c.root, paths, unlocked); err != nil {
+		return nil, nil, err
+	}
 	baseByPath := c.base.ByPath()
 	landed = make([]cleanMerge, 0, len(merges))
 	for _, resolution := range merges {
