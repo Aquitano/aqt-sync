@@ -81,8 +81,10 @@ func warnSkipped(skipped []syncengine.SkippedPath) {
 // silently. Push refuses regardless of the local filesystem: creating such a tree
 // remotely arms the same trap for every other device. On Windows it also refuses
 // paths containing a backslash, which would land under a different path.
+// AQT_TEST_WINDOWS_NAMES=1 applies the Windows check on any OS, so tests can
+// exercise it off Windows.
 func refuseCaseCollisions(entries []syncengine.Entry, dirs []syncengine.DirEntry) error {
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || os.Getenv("AQT_TEST_WINDOWS_NAMES") == "1" {
 		if bad := syncengine.BackslashPaths(entries, dirs); len(bad) > 0 {
 			return fmt.Errorf("refusing to sync %d path(s) containing a backslash (first: %s): Windows reads it as a path separator and would write each under a different path; rename them on another device",
 				len(bad), bad[0])

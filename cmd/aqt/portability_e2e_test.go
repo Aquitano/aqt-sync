@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -56,6 +57,87 @@ func TestDownloadsRefuseCaseTwinsOnFoldingFS(t *testing.T) {
 	_, err := runDownloadsFrom(func(string) ([]byte, error) { return nil, nil }, t.TempDir(), entries, nil)
 	if err == nil || !strings.Contains(err.Error(), "case-colliding") {
 		t.Fatalf("materializing case twins on a folding filesystem: %v", err)
+	}
+}
+
+// Win32 drops trailing dots and spaces, so notes. is notes on Windows. A rename to
+// notes. from Linux reached a Windows device as a download of notes. plus a delete
+// of notes: the download landed on notes, the delete removed it, and the next sync
+// pushed that loss everywhere. The Windows device must refuse and keep the file.
+func TestWindowsRefusesTrailingDotRename(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the Linux device here must create notes., which Windows cannot")
+	}
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	windows := func(on string) {
+		t.Setenv("AQT_TEST_WINDOWS_NAMES", on)
+		t.Setenv("AQT_TEST_CASE_INSENSITIVE", on)
+	}
+	dir := t.TempDir()
+	h.init(dir)
+	writeTree(t, dir, "notes", "keep")
+	h.sync(dir)
+	replica := t.TempDir()
+	h.clone(h.folderID(dir), replica)
+
+	if err := os.Rename(filepath.Join(dir, "notes"), filepath.Join(dir, "notes.")); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(dir)
+
+	windows("1")
+	err := app.runSync(replica, syncOptions{})
+	if err == nil || !strings.Contains(err.Error(), "notes.") {
+		t.Fatalf("Windows sync of a rename to notes.: %v", err)
+	}
+	if got := readTree(t, replica, "notes"); got != "keep" {
+		t.Fatalf("notes = %q after the refused sync", got)
+	}
+
+	// A name Windows can hold lets the refused device sync clean.
+	windows("")
+	if err := os.Rename(filepath.Join(dir, "notes."), filepath.Join(dir, "notes.md")); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(dir)
+	windows("1")
+	h.sync(replica)
+	if got := readTree(t, replica, "notes.md"); got != "keep" {
+		t.Fatalf("notes.md = %q after resolution", got)
+	}
+	assertAbsent(t, replica, "notes")
+}
+
+// A single remote notes. would land as notes on Windows, and that device's next
+// scan would push the rename to every other device.
+func TestWindowsRefusesTrailingDotsAndSpaces(t *testing.T) {
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	for _, p := range []string{"notes.", "notes ", "dir./x", "dir /x"} {
+		if err := refuseCaseCollisions([]syncengine.Entry{{Path: p}}, nil); err == nil {
+			t.Errorf("%q was not refused", p)
+		}
+	}
+	for _, p := range []string{".hidden", "v1.2", " lead"} {
+		if err := refuseCaseCollisions([]syncengine.Entry{{Path: p}}, nil); err != nil {
+			t.Errorf("%q refused: %v", p, err)
+		}
+	}
+}
+
+// Win32 maps CON, NUL, COM1 and the like to devices, with or without an extension
+// on Windows 10, so a file by that name never lands in the folder.
+func TestWindowsRefusesDeviceNames(t *testing.T) {
+	t.Setenv("AQT_TEST_WINDOWS_NAMES", "1")
+	for _, p := range []string{"CON", "nul.txt", "Lpt9.tar.gz", "com¹", "prn .md", "aux/x"} {
+		if err := refuseCaseCollisions([]syncengine.Entry{{Path: p}}, nil); err == nil {
+			t.Errorf("%q was not refused", p)
+		}
+	}
+	for _, p := range []string{"console", "com10", "nullable.txt", "con-fig", "x/lpt"} {
+		if err := refuseCaseCollisions([]syncengine.Entry{{Path: p}}, nil); err != nil {
+			t.Errorf("%q refused: %v", p, err)
+		}
 	}
 }
 
