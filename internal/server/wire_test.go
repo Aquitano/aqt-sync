@@ -10,8 +10,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/aquitano/aqt-sync/internal/api"
 	"github.com/aquitano/aqt-sync/internal/crypto"
@@ -398,4 +404,115 @@ func TestStreamedResourceDownloadMatchesBufferedEncoding(t *testing.T) {
 	if got := rec.Header().Get("Content-Length"); got != fmt.Sprint(len(want)) {
 		t.Fatalf("Content-Length = %q, want %d", got, len(want))
 	}
+}
+
+// The JSON download streams the blob from disk too; it must parse to the same object
+// the buffered json.Marshal did, and advertise its full length up front.
+func TestStreamedResourceJSONMatchesBufferedEncoding(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	token, mk := h.signup("streamed-json@example.com", "passphrase for streaming json")
+	put, code := h.putSized(token, mk, "", 1<<20)
+	if code != http.StatusCreated {
+		t.Fatalf("put = %d, want 201", code)
+	}
+	owner, err := h.store.OwnerByToken(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.store.GetResource(put.ID, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buffered, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := h.raw(http.MethodGet, "/v1/resources/"+put.ID, token, map[string]string{"Accept": "application/json"}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("get = %d, want 200", rec.Code)
+	}
+	var got, want any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("streamed body does not parse: %v", err)
+	}
+	if err := json.Unmarshal(buffered, &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("streamed JSON parses to a different object than the buffered encoding")
+	}
+	if length := rec.Header().Get("Content-Length"); length != fmt.Sprint(rec.Body.Len()) {
+		t.Fatalf("Content-Length = %q, want %d", length, rec.Body.Len())
+	}
+}
+
+// stallingClient is a client that stops reading after a socket buffer's worth of the
+// response. The server's Write that crosses that point blocks until release.
+type stallingClient struct {
+	header  http.Header
+	taken   int
+	stalled chan struct{}
+	once    sync.Once
+	release <-chan struct{}
+}
+
+func (c *stallingClient) Header() http.Header { return c.header }
+func (c *stallingClient) WriteHeader(int)     {}
+func (c *stallingClient) Write(p []byte) (int, error) {
+	c.taken += len(p)
+	if c.taken > 64<<10 {
+		c.once.Do(func() { close(c.stalled) })
+		<-c.release
+	}
+	return len(p), nil
+}
+
+// A public read needs no token, so a JSON read whose client stops reading must not
+// hold memory in proportion to the blob; otherwise a few such requests from one
+// address run the server out of memory.
+func TestStalledJSONReadDoesNotHoldTheBlob(t *testing.T) {
+	// Not parallel, because it measures the live heap and a concurrent test would move it.
+	h := newHarness(t)
+	token, _ := h.signup("stalled-json@example.com", "passphrase for stalled reads")
+	const blobSize = 8 << 20
+	ck, _ := crypto.GenerateContentKey()
+	blob, _ := crypto.Seal(make([]byte, blobSize), ck, crypto.AADBlob)
+	meta, _ := crypto.Seal([]byte(`{"name":"f","size":0}`), ck, crypto.AADMeta)
+	var put api.PutResourceResponse
+	if code := h.do(http.MethodPost, "/v1/resources", token, api.PutResourceRequest{
+		Visibility: api.Public, Blob: blob, EncryptedMeta: meta,
+	}, &put); code != http.StatusCreated {
+		t.Fatalf("put = %d, want 201", code)
+	}
+
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	t.Cleanup(func() { close(release); wg.Wait() })
+	const stalled = 4
+	before := liveHeap()
+	for range stalled {
+		client := &stallingClient{header: http.Header{}, stalled: make(chan struct{}), release: release}
+		req := httptest.NewRequest(http.MethodGet, "/v1/resources/"+put.ID, nil)
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set(api.CapabilityHeader, strconv.Itoa(api.ClientCapability))
+		wg.Go(func() { h.router.ServeHTTP(client, req) })
+		select {
+		case <-client.stalled:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the read never filled a socket buffer")
+		}
+	}
+	if grew := liveHeap() - before; grew > blobSize {
+		t.Fatalf("%d stalled JSON reads of a %d MiB blob hold %d MiB; want under one blob in all",
+			stalled, blobSize>>20, grew>>20)
+	}
+}
+
+func liveHeap() int64 {
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
 }

@@ -52,12 +52,13 @@ All notable changes to this project are documented in this file.
   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
   ([deploy.md](docs/deploy.md#3-reverse-proxy)).
 
-- **Public resource downloads are rate-limited and no longer buffered.**
+- **Public resource downloads are rate-limited and stream their ciphertext.**
   `GET /v1/resources/:id` had no limiter and held each blob in memory twice, so slow
   readers could pin about 128 MiB per request. Anonymous reads now share the public
-  read budget and token reads the device's authed budget, and the envelope form the
-  CLI reads streams from disk. The JSON form the browser share page reads is still
-  buffered.
+  read budget and token reads the device's authed budget. Both the envelope form the
+  CLI reads and the JSON form the browser share page reads stream the blob's
+  ciphertext from disk, so a client that stops reading holds an open file instead of
+  the blob.
 
 - The server stored a grantee handle of any length up to the 32 MiB grant body but
   charged quota a fixed 128 bytes per grant, so one account could store gigabytes
