@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -102,6 +103,98 @@ func TestSyncE2E(t *testing.T) {
 		t.Fatalf("force conflict resolution did not win: %q", got)
 	}
 	assertTreeEqual(t, origin, replica)
+}
+
+func TestSyncDirectionalDryRun(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := t.TempDir(), t.TempDir()
+	h.init(origin)
+	writeTree(t, origin, "old/file", "moved")
+	writeTree(t, origin, "removed-here", "here")
+	writeTree(t, origin, "removed-there", "there")
+	h.sync(origin)
+	h.clone(h.folderID(origin), replica)
+
+	renameOnDisk(t, origin, "old", "new")
+	removeTree(t, origin, "removed-there")
+	writeTree(t, origin, "remote/file", "from origin")
+	h.sync(origin)
+	removeTree(t, replica, "removed-here")
+	writeTree(t, replica, "local/file", "from replica")
+
+	preview := func(opts syncOptions, want []planLine) {
+		t.Helper()
+		opts.dryRun = true
+		app.json = true
+		out := captureStdout(t, func() { h.syncOpts(replica, opts) })
+		app.json = false
+		var got []planLine
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got == nil || !slices.Equal(got, want) {
+			t.Fatalf("plan = %+v, want %+v", got, want)
+		}
+	}
+	push, pull := syncOptions{pushOnly: true}, syncOptions{pullOnly: true}
+	outgoing := []planLine{
+		{Action: "upload", Path: "local/file"},
+		{Action: "delete-remote", Path: "removed-here"},
+		{Action: "upload", Path: "local", Dir: true},
+	}
+	preview(push, outgoing)
+	preview(pull, []planLine{
+		{Action: "rename", Direction: "pull", From: "old", To: "new", Dir: true},
+		{Action: "download", Path: "remote/file"},
+		{Action: "delete-local", Path: "removed-there"},
+		{Action: "download", Path: "remote", Dir: true},
+	})
+	h.syncOpts(replica, pull)
+	assertAbsent(t, replica, "old")
+	assertAbsent(t, replica, "removed-there")
+	if readTree(t, replica, "new/file") != "moved" || readTree(t, replica, "remote/file") != "from origin" {
+		t.Fatal("pull did not apply the previewed changes")
+	}
+	preview(pull, nil)
+	out := captureStdout(t, func() { h.syncOpts(replica, syncOptions{pullOnly: true, dryRun: true}) })
+	if strings.TrimSpace(out) != "no changes in this direction (3 skipped)" {
+		t.Fatalf("pull preview with pending local changes: %q", out)
+	}
+
+	writeTree(t, origin, "later", "still incoming")
+	h.sync(origin)
+	preview(push, outgoing)
+	h.syncOpts(replica, push)
+	assertAbsent(t, replica, "later")
+	preview(pull, []planLine{{Action: "download", Path: "later"}})
+	h.syncOpts(replica, pull)
+	h.sync(origin)
+	assertTreeEqual(t, origin, replica)
+}
+
+func TestSyncForcePreviewShowsDiscardedEdit(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := t.TempDir(), t.TempDir()
+	h.init(origin)
+	writeTree(t, origin, "old.md", "original")
+	h.sync(origin)
+	h.clone(h.folderID(origin), replica)
+	writeTree(t, origin, "old.md", "edited on server")
+	h.sync(origin)
+	renameOnDisk(t, replica, "old.md", "new.md")
+
+	out := captureStdout(t, func() { h.syncOpts(replica, syncOptions{force: true, dryRun: true}) })
+	if !strings.Contains(out, "delete-remote old.md") || !strings.Contains(out, "new.md") {
+		t.Fatalf("the preview hid the deletion of the edited file:\n%s", out)
+	}
+	h.syncOpts(replica, syncOptions{force: true})
+	h.sync(origin)
+	assertAbsent(t, origin, "old.md")
+	if got := readTree(t, origin, "new.md"); got != "original" {
+		t.Fatalf("forced rename kept %q", got)
+	}
 }
 
 // TestSyncConflictCopyBothModified covers --conflicts=copy on a two-sided edit: the

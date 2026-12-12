@@ -124,6 +124,22 @@ func TestStatusIncomingE2E(t *testing.T) {
 	}
 }
 
+func TestStatusAfterPushOnly(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := t.TempDir(), t.TempDir()
+	h.init(origin)
+	h.sync(origin)
+	h.clone(h.folderID(origin), replica)
+
+	writeTree(t, origin, "incoming.md", "on server")
+	h.sync(origin)
+	h.syncOpts(replica, syncOptions{pushOnly: true})
+	if out := captureStdout(t, func() { app.mustStatus(t, replica) }); !strings.Contains(out, "incoming.md") {
+		t.Fatalf("CLI status lost the pending download: %s", out)
+	}
+}
+
 func (app *application) mustStatus(t *testing.T, dir string) {
 	t.Helper()
 	app.mustStatusOpts(t, dir, statusOptions{})

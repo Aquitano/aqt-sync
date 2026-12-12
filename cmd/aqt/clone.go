@@ -139,7 +139,7 @@ func (app *application) runClone(ref, dir string, adopt bool, password string) e
 		if err := folderstate.SaveState(staging, folderstate.State{
 			ID: id, Server: prof.Server,
 			Profile: profileName, Account: account, Fingerprint: fingerprint,
-			RemoteVersion: res.Version,
+			RemoteVersion: res.Version, BaseVersion: res.Version,
 		}); err != nil {
 			return err
 		}
