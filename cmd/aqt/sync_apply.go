@@ -30,9 +30,7 @@ import (
 type applyCtx struct {
 	root       string
 	cl         *client.Client
-	opts       syncOptions
-	base       syncengine.Manifest
-	trustBase  bool
+	previous   *syncengine.Manifest
 	local      syncengine.Manifest
 	remote     syncengine.Manifest
 	conv       crypto.ConvergenceKey
@@ -85,9 +83,8 @@ var syncParents = syncengine.SyncParents
 // A missing base object, binary/oversized content, delete/modify pair, overlapping
 // edit, or exhausted merge budget is returned in fallback so normal copy semantics
 // preserve both sides.
-func (app *application) resolveTextMerges(c applyCtx, actions []syncengine.Action, localByPath, remoteByPath map[string]syncengine.Entry) ([]cleanMerge, map[string]bool, error) {
+func (app *application) resolveTextMerges(c applyCtx, actions []syncengine.Action, localByPath, baseByPath, remoteByPath map[string]syncengine.Entry) ([]cleanMerge, map[string]bool, error) {
 	fallback := map[string]bool{}
-	baseByPath := c.base.ByPath()
 	var candidates []string
 	var sourceEntries []syncengine.Entry
 	for _, a := range actions {
@@ -180,124 +177,10 @@ type applyState struct {
 	newBaseDirs map[string]syncengine.DirEntry
 }
 
-func newApplyState(c applyCtx) applyState {
-	return applyState{
-		merged:      c.remote.ByPath(),
-		newBase:     c.base.ByPath(),
-		mergedDirs:  c.remote.DirsByPath(),
-		newBaseDirs: c.base.DirsByPath(),
-	}
-}
-
-// actionSides is what one action stream reconciles: the two sides as they stand now,
-// and the two manifests being built from them. merged and newBase are written in place.
-type actionSides[T any] struct {
-	local, remote   map[string]T
-	merged, newBase map[string]T
-}
-
-// applyWork is the transfer work one action stream produces.
-type applyWork[T any] struct {
-	uploads       []T
-	downloads     []T
-	localDeletes  []string
-	remoteChanged bool
-}
-
-// classifyActions folds one action stream into the merged manifest and the new base,
-// and collects the transfers the apply pass will run. Files and tracked directories
-// take the same four-case gate over different element types; --pull-only and
-// --push-only drop the half the caller asked to skip. Nothing is uploaded for a
-// directory — it rides in the manifest — so a directory stream's uploads are unused.
-func classifyActions[T any](actions []syncengine.Action, sides actionSides[T], push, pull bool) applyWork[T] {
-	var w applyWork[T]
-	for _, a := range actions {
-		switch a.Kind {
-		case syncengine.Upload, syncengine.Conflict: // Conflict only survives here with --force
-			if !push {
-				continue
-			}
-			e, ok := sides.local[a.Path]
-			if !ok {
-				// A conflict resolved local-wins where the path is gone locally (local
-				// delete vs remote modify): local winning means deleting it on the remote
-				// too. Recording the zero element here would PUT a path-less empty entry,
-				// drop the remote edit, and corrupt the manifest (several such paths
-				// collapse to one on reload).
-				delete(sides.merged, a.Path)
-				delete(sides.newBase, a.Path)
-				w.remoteChanged = true
-				continue
-			}
-			sides.merged[a.Path] = e
-			sides.newBase[a.Path] = e
-			w.uploads = append(w.uploads, e)
-			w.remoteChanged = true
-		case syncengine.DeleteRemote:
-			if !push {
-				continue
-			}
-			delete(sides.merged, a.Path)
-			delete(sides.newBase, a.Path)
-			w.remoteChanged = true
-		case syncengine.Download:
-			if !pull {
-				continue
-			}
-			e := sides.remote[a.Path]
-			w.downloads = append(w.downloads, e)
-			sides.newBase[a.Path] = e
-		case syncengine.DeleteLocal:
-			if !pull {
-				continue
-			}
-			w.localDeletes = append(w.localDeletes, a.Path)
-			delete(sides.newBase, a.Path)
-		}
-	}
-	return w
-}
-
-// foldConvergedPaths records the paths the two sides already agree on, which Plan emits
-// no action for. Content that converged to the same hash goes into the new base, or it
-// stays "changed on both sides" forever: a later remote-only delete is then misread as a
-// local add, the file is re-pushed, and the deletion never propagates. Keep the local
-// entry (same hash as remote): base.json is local-only bookkeeping, and the local entry
-// carries this machine's mtime, so the next sync stat-fast-paths the file instead of
-// re-hashing it. A directory both sides created with one mode folds the same way, or a
-// later delete of it elsewhere is re-pushed as a local add.
-func foldConvergedPaths(st applyState, localByPath, remoteByPath map[string]syncengine.Entry, localDirs, remoteDirs map[string]syncengine.DirEntry) {
-	for p, le := range localByPath {
-		if re, ok := remoteByPath[p]; ok && le.Hash == re.Hash {
-			st.newBase[p] = le
-		}
-	}
-	for p, ld := range localDirs {
-		if rd, ok := remoteDirs[p]; ok && ld.Mode == rd.Mode {
-			st.newBaseDirs[p] = ld
-		}
-	}
-	dropVanished(st.newBase, localByPath, remoteByPath)
-	dropVanished(st.newBaseDirs, localDirs, remoteDirs)
-}
-
-// dropVanished is the deletion counterpart of the fold: a path gone on both sides plans
-// no action (agreement, not conflict), so nothing else removes its base record, and it
-// would read as a forever-pending local delete.
-func dropVanished[T any](recorded, local, remote map[string]T) {
-	for p := range recorded {
-		_, l := local[p]
-		_, r := remote[p]
-		if !l && !r {
-			delete(recorded, p)
-		}
-	}
-}
-
 // materializeConflictCopies preserves the remote side of every content conflict as a
 // local copy BEFORE any local-wins remote mutation runs, so the remote bytes survive on
-// disk even if the push dies mid-apply. The primary path is resolved local-wins by the
-// classifier. Copies land at fresh, collision-checked paths, so they never overwrite
+// disk even if the push dies mid-apply. The plan keeps the local primary path.
+// Copies land at fresh, collision-checked paths, so they never overwrite
 // anything and skip the download drift guard.
 func (app *application) materializeConflictCopies(c applyCtx, actions []syncengine.Action, mergeFallback map[string]bool, remoteByPath map[string]syncengine.Entry) (err error) {
 	if c.mode != conflictCopy && c.mode != conflictMerge {
@@ -381,7 +264,7 @@ func (app *application) pushMergedManifest(c applyCtx, st applyState) (folderCom
 // A newer local edit in the merge->PUT window wins on disk: its merge is reported as a
 // conflict, its base record is left at the pre-merge entry, and the next sync re-plans
 // it against the committed merge.
-func landCleanMerges(c applyCtx, merges []cleanMerge, newBase map[string]syncengine.Entry) (landed []cleanMerge, conflicts []string, err error) {
+func landCleanMerges(c applyCtx, merges []cleanMerge, baseByPath, newBase map[string]syncengine.Entry) (landed []cleanMerge, conflicts []string, err error) {
 	paths := make([]string, len(merges))
 	for i, resolution := range merges {
 		paths[i] = resolution.path
@@ -391,7 +274,6 @@ func landCleanMerges(c applyCtx, merges []cleanMerge, newBase map[string]synceng
 	if err := unlockParents(c.root, paths, unlocked); err != nil {
 		return nil, nil, err
 	}
-	baseByPath := c.base.ByPath()
 	landed = make([]cleanMerge, 0, len(merges))
 	for _, resolution := range merges {
 		hash, exists, isDir, err := syncengine.HashOnDisk(c.root, resolution.path)
@@ -603,40 +485,47 @@ func (st applyState) baseMatchesTree() bool {
 // The final base includes converged paths and local mtimes even when no actions
 // were planned. Only a complete match with the committed tree permits reuse:
 // partial directions, ignored paths and late conflicts can all leave gaps.
-func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersion int, root *crypto.Chunk) error {
+func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersion int, root *crypto.Chunk, full bool) error {
 	next := manifestFrom(st.newBase, syncedVersion)
 	next.Dirs = dirsFrom(st.newBaseDirs)
 	if st.baseMatchesTree() {
 		next.ReconciledRoot = root
 	}
-	newRoot := next.ReconciledRoot != nil && !sameTreeRoot(c.base.ReconciledRoot, next.ReconciledRoot)
-	if !c.trustBase || c.base.LegacyBase || newRoot || !sameBaseEntries(c.base, next) {
+	prev := c.previous
+	newRoot := next.ReconciledRoot != nil && (prev == nil || !sameTreeRoot(prev.ReconciledRoot, next.ReconciledRoot))
+	if prev == nil || prev.LegacyBase || newRoot || !sameBaseEntries(*prev, next) {
 		if err := folderstate.SaveBase(c.root, app.profile, next); err != nil {
 			return err
 		}
 	}
-	folderstate.RecordRemoteVersion(c.root, syncedVersion)
+	folderstate.RecordSync(c.root, folderstate.SyncResult{
+		Version:     syncedVersion,
+		BaseCurrent: next.ReconciledRoot != nil,
+		Full:        full,
+	})
 	return nil
 }
 
 // applySync runs the reconciliation the plan describes, in the one order that is safe:
 // classify both action streams, refuse case collisions, preserve conflicting remote
 // bytes, commit the merged manifest to the server, then touch local files.
-func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirActions []syncengine.Action) error {
+func (app *application) applySync(c applyCtx, plan syncengine.SyncPlan) error {
 	// c holds by-value copies of the caller's keys ([32]byte, so the caller's
 	// deferred wipes do not reach them); scrub this frame's copies on exit.
 	defer c.ck.Wipe()
 	defer c.conv.Wipe()
 	defer c.mk.Wipe()
-	push := !c.opts.pullOnly
-	pull := !c.opts.pushOnly
+	if plan.Blocked() {
+		return app.reportSyncConflicts(plan.Conflicts)
+	}
 	localByPath := c.local.ByPath()
+	baseByPath := plan.Base.ByPath()
 	remoteByPath := c.remote.ByPath()
 	var cleanMerges []cleanMerge
 	mergeFallback := map[string]bool{}
 	if c.mode == conflictMerge {
 		var err error
-		cleanMerges, mergeFallback, err = app.resolveTextMerges(c, actions, localByPath, remoteByPath)
+		cleanMerges, mergeFallback, err = app.resolveTextMerges(c, plan.Files, localByPath, baseByPath, remoteByPath)
 		if err != nil {
 			return err
 		}
@@ -645,39 +534,31 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 		}
 	}
 
-	st := newApplyState(c)
-	files := classifyActions(actions, actionSides[syncengine.Entry]{
-		local: localByPath, remote: remoteByPath, merged: st.merged, newBase: st.newBase,
-	}, push, pull)
-	// Tracked directories (empty dirs and modes) reconcile alongside files, but their
-	// filesystem ops run in a dedicated pass after files. Any remaining directory
-	// conflict has already been accepted by --force.
-	localDirs := c.local.DirsByPath()
-	remoteDirs := c.remote.DirsByPath()
-	dirs := classifyActions(dirActions, actionSides[syncengine.DirEntry]{
-		local: localDirs, remote: remoteDirs, merged: st.mergedDirs, newBase: st.newBaseDirs,
-	}, push, pull)
-	remoteChanged := files.remoteChanged || dirs.remoteChanged
-
-	foldConvergedPaths(st, localByPath, remoteByPath, localDirs, remoteDirs)
+	files := plan.FileWork(localByPath, remoteByPath)
+	dirs := plan.DirWork(c.local.DirsByPath(), c.remote.DirsByPath())
+	st := applyState{
+		merged: files.Merged, newBase: files.NewBase,
+		mergedDirs: dirs.Merged, newBaseDirs: dirs.NewBase,
+	}
+	remoteChanged := files.RemoteChanged || dirs.RemoteChanged
 
 	// A push must not commit case-twins to the server — they arm a data-loss trap
 	// for every case-insensitive device — and a pull onto a case-folding filesystem
 	// must not land them locally. An inherited remote twin deliberately wedges the
 	// push too: renaming one member locally is the resolution, and the error says so.
 	foldFS := syncengine.CaseInsensitiveDir(c.root)
-	if (push && remoteChanged) || foldFS {
+	if remoteChanged || foldFS {
 		if err := refuseCaseCollisions(manifestFrom(st.merged, 0).Entries, dirsFrom(st.mergedDirs)); err != nil {
 			return err
 		}
 	}
 
-	if err := app.materializeConflictCopies(c, actions, mergeFallback, remoteByPath); err != nil {
+	if err := app.materializeConflictCopies(c, plan.Files, mergeFallback, remoteByPath); err != nil {
 		return err
 	}
 
 	syncedVersion, syncedRoot := c.version, c.remote.ReconciledRoot
-	if push && remoteChanged {
+	if remoteChanged {
 		commit, err := app.pushMergedManifest(c, st)
 		if err != nil {
 			return err
@@ -685,12 +566,12 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 		syncedVersion, syncedRoot = commit.Version, &commit.root
 	}
 
-	landedMerges, mergeConflicts, err := landCleanMerges(c, cleanMerges, st.newBase)
+	landedMerges, mergeConflicts, err := landCleanMerges(c, cleanMerges, baseByPath, st.newBase)
 	if err != nil {
 		return err
 	}
 
-	downloads, localDeletes, conflicts, err := filterDriftedTargets(c.root, files.downloads, files.localDeletes, localByPath, remoteByPath, c.base.ByPath(), st.newBase)
+	downloads, localDeletes, conflicts, err := filterDriftedTargets(c.root, files.Downloads, files.LocalDeletes, localByPath, remoteByPath, baseByPath, st.newBase)
 	if err != nil {
 		return err
 	}
@@ -698,7 +579,7 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 
 	work, err := app.applyLocalTree(c, st, localApply{
 		downloads: downloads, localDeletes: localDeletes,
-		dirDownloads: dirs.downloads, dirRemovals: dirs.localDeletes,
+		dirDownloads: dirs.Downloads, dirRemovals: dirs.LocalDeletes,
 	}, foldFS)
 	if err != nil {
 		return err
@@ -711,10 +592,11 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 	if err := syncParents(c.root, work.touchedPaths(mergedPaths)); err != nil {
 		return err
 	}
-	if err := app.persistSyncState(c, st, syncedVersion, syncedRoot); err != nil {
+	full := plan.Policy.Direction == syncengine.TwoWay && len(conflicts) == 0 && len(c.local.Skipped) == 0
+	if err := app.persistSyncState(c, st, syncedVersion, syncedRoot, full); err != nil {
 		return err
 	}
-	app.summarize(files.uploads, work.downloads, work.localDeletes, mergedPaths)
+	app.summarize(files.Uploads, work.downloads, work.localDeletes, mergedPaths)
 	if len(conflicts) > 0 {
 		sort.Strings(conflicts)
 		printPaths("conflict", conflicts)

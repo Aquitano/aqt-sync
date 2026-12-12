@@ -30,9 +30,6 @@ func contentHash(s string) string {
 func TestApplySyncReplacesDirectoryWithFile(t *testing.T) {
 	app := &application{ctx: context.Background()}
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, syncengine.ControlDir), 0o700); err != nil {
-		t.Fatal(err)
-	}
 	writeTree(t, root, "foo/a", "a")
 	writeTree(t, root, "foo/b", "b")
 
@@ -46,9 +43,8 @@ func TestApplySyncReplacesDirectoryWithFile(t *testing.T) {
 	const fileContent = "foo is a regular file now"
 	remote := syncengine.Manifest{Entries: []syncengine.Entry{{Path: "foo", Hash: "foo-file", Inline: []byte(fileContent)}}}
 
-	actions := syncengine.Plan(base, base, remote)
-	apply := applyCtx{root: root, opts: syncOptions{pullOnly: true}, base: base, local: base, remote: remote}
-	if err := app.applySync(apply, actions, nil); err != nil {
+	apply, plan := applyTestCtx(t, root, base, base, remote)
+	if err := app.applySync(apply, plan); err != nil {
 		t.Fatalf("applySync: %v", err)
 	}
 
@@ -69,15 +65,19 @@ func TestApplySyncReplacesDirectoryWithFile(t *testing.T) {
 	}
 }
 
-// applyTestCtx builds the apply context plus the actions for a pull-only reconcile,
+// applyTestCtx builds the apply context and plan for a pull-only reconcile,
 // creating the control dir folderstate.SaveBase needs.
-func applyTestCtx(t *testing.T, root string, base, local, remote syncengine.Manifest) (applyCtx, []syncengine.Action) {
+func applyTestCtx(t *testing.T, root string, base, local, remote syncengine.Manifest) (applyCtx, syncengine.SyncPlan) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(root, syncengine.ControlDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	actions := syncengine.Plan(local, base, remote)
-	return applyCtx{root: root, opts: syncOptions{pullOnly: true}, base: base, local: local, remote: remote}, actions
+	policy := syncengine.SyncPolicy{Direction: syncengine.PullOnly}
+	plan, err := policy.Plan(root, local, &base, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return applyCtx{root: root, local: local, remote: remote}, plan
 }
 
 // A file edited in the snapshot->apply window must not be deleted by a remote delete:
@@ -91,9 +91,9 @@ func TestApplySyncSkipsDeleteOfWindowEditedFile(t *testing.T) {
 	// The snapshot (and base) recorded the pre-edit content; the remote dropped the file.
 	orig := syncengine.Entry{Path: "f", Hash: contentHash("orig"), Inline: []byte("orig")}
 	base := syncengine.Manifest{Entries: []syncengine.Entry{orig}}
-	apply, actions := applyTestCtx(t, root, base, base, syncengine.Manifest{})
+	apply, plan := applyTestCtx(t, root, base, base, syncengine.Manifest{})
 
-	if err := app.applySync(apply, actions, nil); !errors.Is(err, errConflictsRemain) {
+	if err := app.applySync(apply, plan); !errors.Is(err, errConflictsRemain) {
 		t.Fatalf("applySync = %v, want errConflictsRemain", err)
 	}
 	if got := readTree(t, root, "f"); got != "edited in the window" {
@@ -112,9 +112,9 @@ func TestApplySyncSkipsOverwriteOfWindowEditedFile(t *testing.T) {
 	remote := syncengine.Manifest{Entries: []syncengine.Entry{
 		{Path: "g", Hash: contentHash("from remote"), Inline: []byte("from remote")},
 	}}
-	apply, actions := applyTestCtx(t, root, base, base, remote)
+	apply, plan := applyTestCtx(t, root, base, base, remote)
 
-	if err := app.applySync(apply, actions, nil); !errors.Is(err, errConflictsRemain) {
+	if err := app.applySync(apply, plan); !errors.Is(err, errConflictsRemain) {
 		t.Fatalf("applySync = %v, want errConflictsRemain", err)
 	}
 	if got := readTree(t, root, "g"); got != "edited in the window" {
@@ -134,9 +134,9 @@ func TestApplySyncOverwritesUnchangedFile(t *testing.T) {
 	remote := syncengine.Manifest{Entries: []syncengine.Entry{
 		{Path: "g", Hash: contentHash("from remote"), Inline: []byte("from remote")},
 	}}
-	apply, actions := applyTestCtx(t, root, base, base, remote)
+	apply, plan := applyTestCtx(t, root, base, base, remote)
 
-	if err := app.applySync(apply, actions, nil); err != nil {
+	if err := app.applySync(apply, plan); err != nil {
 		t.Fatalf("applySync = %v, want nil", err)
 	}
 	if got := readTree(t, root, "g"); got != "from remote" {
