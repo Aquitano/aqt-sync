@@ -117,8 +117,9 @@ git push -u origin main
 
 `aqt --help` lists everything. A few more things worth knowing about:
 
-- `aqt tui` opens a lazygit-style dashboard for the tracked folder you are in. Every
-  action runs the matching `aqt` command and streams its output into a log pane.
+- `aqt tui` opens a dashboard for the current folder. In Files, press `p` to
+  preview the next sync, `s` to sync, or `?` for help. Status shows the last
+  successful two-way sync and whether a snapshot covers the server version.
 - `aqt snapshot list|diff|prune` manages folder snapshots. `aqt checkpoint
   <name>` takes one that retention never prunes, and `aqt restore <name>` brings it back.
   Use `aqt restore <name-or-id> --out <dir>` to write a plaintext copy elsewhere.

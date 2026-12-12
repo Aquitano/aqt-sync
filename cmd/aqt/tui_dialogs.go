@@ -197,10 +197,10 @@ func (d *tuiMenu) View(width int) string {
 
 // --- help overlay ---
 
-// tuiHelp lists the keybindings. tracked gates the keys that only work inside a
-// tracked folder (sync, checkpoint, new snapshot, restore in place), so the overlay
-// never advertises an action the panel would refuse.
-type tuiHelp struct{ tracked bool }
+type tuiHelp struct {
+	panel   tuiPanelID
+	tracked bool
+}
 
 func (d *tuiHelp) Update(msg tea.KeyMsg) (tea.Cmd, bool) {
 	switch msg.String() {
@@ -211,53 +211,45 @@ func (d *tuiHelp) Update(msg tea.KeyMsg) (tea.Cmd, bool) {
 }
 
 func (d *tuiHelp) View(width int) string {
-	type helpSection struct {
-		title string
-		keys  [][2]string
-	}
-	snapshotKeys := [][2]string{
-		{"d", "diff against live tree"}, {"a", "anchor / unanchor"}, {"x", "delete"},
-	}
-	if d.tracked {
-		snapshotKeys = [][2]string{
-			{"d", "diff against live tree"}, {"n", "new snapshot (optional label)"},
-			{"a", "anchor / unanchor"}, {"R", "restore in place"}, {"x", "delete"},
+	var lines []string
+	row := func(items ...string) { lines = append(lines, strings.Join(items, "    ")) }
+	hint := tuiKeyHint
+	row(hint("1-4", "panel"), hint("tab", "next"), hint("shift+tab", "previous"))
+	row(hint("j/k", "move"), hint("g/G", "top/bottom"), hint("/", "filter"))
+	row(hint("enter", "inspect"), hint("esc", "back"), hint("@", "log"))
+	row(hint("space", "actions"), hint("r", "refresh"), hint("q", "quit"))
+	row(hint("ctrl+x", "cancel running command"))
+	row("")
+	switch d.panel {
+	case tuiPanelFiles:
+		if d.tracked {
+			row(tuiStyleTitleHot.Render("Files"))
+			row(hint("s", "sync"), hint("p", "preview"), hint("S", "sync options"))
+			row(hint("u", "push only"), hint("d", "pull only"), hint("C", "compare"))
+			row(hint("c", "checkpoint"), hint("w", "watch agent"))
+		} else {
+			row("Open a tracked folder to sync files.")
 		}
-	}
-	sections := []helpSection{
-		{"Navigate", [][2]string{
-			{"1-4", "jump to panel"}, {"tab / shift+tab", "next / previous panel"},
-			{"j/k, ↓/↑", "move selection"}, {"g / G", "top / bottom"},
-			{"enter", "inspect in main pane"}, {"esc", "back / close"},
-			{"/", "filter panel"}, {"@", "toggle command log"},
-			{"space", "actions menu for the panel"},
-			{"r", "refresh"}, {"q", "quit"},
-		}},
-	}
-	if d.tracked {
-		sections = append(sections, helpSection{"Files", [][2]string{
-			{"s", "sync now"}, {"S", "sync options (dry-run, push/pull-only, …)"},
-			{"c", "checkpoint (named, never pruned)"},
-		}})
-	}
-	sections = append(sections,
-		helpSection{"Snapshots", snapshotKeys},
-		helpSection{"Resources", [][2]string{
-			{"y", "copy ref / share link"}, {"s", "share (public link, lifecycle options)"},
-			{"p", "make private (rotates key, old links die)"}, {"x", "delete"},
-		}},
-	)
-	var b strings.Builder
-	for i, s := range sections {
-		if i > 0 {
-			b.WriteString("\n\n")
+	case tuiPanelStatus:
+		row(tuiStyleTitleHot.Render("Status"))
+		row(hint("u", "push file"), hint("i", "init"), hint("c", "clone"))
+		row(hint("h", "shares"), hint("o", "contacts"), hint("d", "devices"))
+	case tuiPanelSnapshots:
+		row(tuiStyleTitleHot.Render("Snapshots"))
+		row(hint("d", "diff"), hint("o", "restore copy"), hint("a", "anchor"))
+		if d.tracked {
+			row(hint("n", "new snapshot"), hint("R", "restore in place"))
 		}
-		b.WriteString(tuiStyleTitleHot.Render(s.title))
-		for _, k := range s.keys {
-			b.WriteString("\n  " + tuiStyleKey.Render(tuiPadTrunc(k[0], 16)) + tuiStyleKeyLabel.Render(k[1]))
-		}
+		row(hint("P", "prune"), hint("f", "list filters"), hint("x", "delete"))
+	case tuiPanelResources:
+		row(tuiStyleTitleHot.Render("Resources"))
+		row(hint("y", "copy link"), hint("s", "share"), hint("S", "grant"))
+		row(hint("o", "pull file"), hint("c", "clone folder"))
+		row(hint("p", "make private"), hint("x", "delete"))
 	}
-	return tuiDialogBox("Keybindings", b.String(), width)
+	row("")
+	row(hint("esc", "close help"))
+	return tuiDialogBox("Keybindings", strings.Join(lines, "\n"), width)
 }
 
 // tuiDialogBox renders a floating box; the model centers it over the layout.

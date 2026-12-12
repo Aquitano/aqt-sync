@@ -111,7 +111,11 @@ func TestTUIIssue92SingleKeyActions(t *testing.T) {
 	m := app.testModel(t)
 
 	m.setFocus(tuiPanelFiles)
-	_, cmd := m.handleKey(key("u"))
+	_, cmd := m.handleKey(key("p"))
+	if got := strings.Join(tuiRequestArgs(t, cmd), " "); got != "sync /tmp/vault --dry-run" {
+		t.Fatalf("preview args = %q", got)
+	}
+	_, cmd = m.handleKey(key("u"))
 	if got := strings.Join(tuiRequestArgs(t, cmd), " "); got != "sync /tmp/vault --push-only" {
 		t.Fatalf("push-only args = %q", got)
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"slices"
 	"strings"
@@ -53,7 +54,9 @@ func (app *application) testModel(t *testing.T) *tuiModel {
 		root:     "/tmp/vault",
 		exe:      "/bin/aqt-test",
 	}
-	m := newTUIModel(ctx, "fold_1", nil)
+	m := newTUIModel(ctx, folderstate.State{ID: "fold_1"}, nil)
+	m.panels[tuiPanelFiles].loading = false
+	m.panels[tuiPanelSnapshots].loading = false
 	// The expiry tick is what the toast tests assert on, not how long it waits;
 	// at the real TTL each of those assertions costs four seconds of sleeping.
 	m.toastTTL = time.Millisecond
@@ -711,10 +714,9 @@ func TestTUIStatusVerdict(t *testing.T) {
 	// Conflicts outrank pending local changes.
 	m.local = testChanges([]string{"a"}, nil)
 	m.conflicts = []string{"x.conflict-h-1", "y.conflict-h-1"}
-	m.remoteOK = true
-	m.remote = tuiRemoteMsg{note: "up to date with the server"}
+	m.remote = tuiRemoteMsg{state: incomingCurrent}
 	txt, style := m.statusVerdict()
-	if !strings.Contains(txt, "2 conflict copies") || !strings.Contains(txt, "resolve") {
+	if !strings.Contains(txt, "2 conflict copies") {
 		t.Fatalf("conflict verdict = %q", txt)
 	}
 	if style.GetForeground() != tuiStyleConflict.GetForeground() {
@@ -724,9 +726,9 @@ func TestTUIStatusVerdict(t *testing.T) {
 	// Local + file-level incoming reads as pending in both directions.
 	m.conflicts = nil
 	m.local = testChanges([]string{"a", "b"}, nil)
-	m.remote = tuiRemoteMsg{fileLevel: true, incoming: testChanges([]string{"c"}, nil)}
+	m.remote = tuiRemoteMsg{state: incomingAhead, incoming: testChanges([]string{"c"}, nil)}
 	txt, style = m.statusVerdict()
-	if txt != "● needs sync — 2 up · 1 down" {
+	if txt != "● 2 local · 1 incoming" {
 		t.Fatalf("needs-sync verdict = %q", txt)
 	}
 	if style.GetForeground() != tuiStyleMod.GetForeground() {
@@ -735,13 +737,13 @@ func TestTUIStatusVerdict(t *testing.T) {
 
 	// A pack folder only knows the server is ahead, not by which files.
 	m.local = changeSet{}
-	m.remote = tuiRemoteMsg{note: "server is ahead by 2 version(s)"}
-	if txt, _ = m.statusVerdict(); txt != "● needs sync — server ahead" {
+	m.remote = tuiRemoteMsg{state: incomingAhead}
+	if txt, _ = m.statusVerdict(); txt != "● server ahead" {
 		t.Fatalf("coarse-ahead verdict = %q", txt)
 	}
 
 	// A server problem with nothing local surfaces the note.
-	m.remote = tuiRemoteMsg{err: errors.New("boom"), note: "server check failed"}
+	m.remote = tuiRemoteMsg{err: errors.New("boom")}
 	txt, style = m.statusVerdict()
 	if txt != "! server check failed" {
 		t.Fatalf("error verdict = %q", txt)
@@ -751,7 +753,7 @@ func TestTUIStatusVerdict(t *testing.T) {
 	}
 
 	// Clean and confirmed.
-	m.remote = tuiRemoteMsg{note: "up to date with the server"}
+	m.remote = tuiRemoteMsg{state: incomingCurrent}
 	txt, style = m.statusVerdict()
 	if txt != "✓ in sync" {
 		t.Fatalf("clean verdict = %q", txt)
@@ -761,7 +763,6 @@ func TestTUIStatusVerdict(t *testing.T) {
 	}
 
 	// Before the first server reply, with nothing local.
-	m.remoteOK = false
 	m.remote = tuiRemoteMsg{}
 	txt, style = m.statusVerdict()
 	if txt != "… checking server" {
@@ -773,7 +774,7 @@ func TestTUIStatusVerdict(t *testing.T) {
 
 	// Before the reply but with local changes, the local-only verdict still shows.
 	m.local = testChanges(nil, []string{"z"})
-	if txt, _ = m.statusVerdict(); txt != "● needs sync — 1 up" {
+	if txt, _ = m.statusVerdict(); txt != "● 1 local" {
 		t.Fatalf("local-only verdict = %q", txt)
 	}
 }
@@ -787,7 +788,7 @@ func TestTUIBottomBarGating(t *testing.T) {
 		unlocked: true,
 		exe:      "/bin/aqt-test",
 	}
-	m := newTUIModel(ctx, "fold_1", nil)
+	m := newTUIModel(ctx, folderstate.State{}, nil)
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	m.setFocus(tuiPanelFiles)
 	bar := m.bottomBar()
@@ -801,6 +802,111 @@ func TestTUIBottomBarGating(t *testing.T) {
 	// Inside a tracked folder the sync hint returns.
 	if fm := app.testModel(t); !strings.Contains(fm.bottomBar(), "sync") {
 		t.Fatal("folder-mode files bar should advertise sync")
+	}
+}
+
+func TestTUICompactLayout(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	m := app.testModel(t)
+	m.handleKey(key("G"))
+	for _, size := range []tea.WindowSizeMsg{{Width: 80, Height: 24}, {Width: 60, Height: 16}} {
+		m.Update(size)
+		view := m.View()
+		for _, want := range []string{"p preview", "? help", "q quit", "pre-release"} {
+			if !strings.Contains(view, want) {
+				t.Fatalf("missing %q at %dx%d:\n%s", want, size.Width, size.Height, view)
+			}
+		}
+		if !strings.Contains(m.vp.View(), "extra copy.") && m.vp.TotalLineCount() <= m.vp.Height {
+			t.Fatal("the end of the conflict instructions was clipped")
+		}
+		m.handleKey(key("?"))
+		if !strings.Contains(m.View(), "close help") {
+			t.Fatal("the bottom of help was clipped")
+		}
+		m.handleKey(key("esc"))
+	}
+	m.toastErr("cannot read the local base")
+	if bar := m.bottomBar(); !strings.Contains(bar, "cannot read") || !strings.Contains(bar, "q quit") {
+		t.Fatalf("missing error or navigation: %q", bar)
+	}
+}
+
+func TestTUIFreshnessRequiresBothChecks(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	m := app.testModel(t)
+	m.Update(tuiLocalMsg{})
+	m.Update(tuiSnapshotsMsg{rows: []snapshotRow{{ResourceID: "fold_2", Version: 4}}})
+	m.Update(tuiRemoteMsg{state: incomingCurrent, version: 4, folder: folderstate.State{ID: "fold_2"}})
+	if !strings.Contains(m.View(), "Snapshot of server v4") || !strings.Contains(m.folderDetail(), "aqt://fold_2") {
+		t.Fatal("the folder reference or snapshot still uses the startup binding")
+	}
+	m.checkFolder()
+	m.Update(tuiSnapshotsMsg{seq: m.snapshotSeq, rows: m.snaps})
+	m.Update(tuiRemoteMsg{seq: m.folderSeq, state: incomingCurrent, version: 6})
+	if strings.Contains(m.View(), "in sync") {
+		t.Fatal("server response alone reported success during a scan")
+	}
+	m.Update(tuiLocalMsg{seq: m.folderSeq, err: errors.New("cannot read the local base")})
+	m.Update(tuiLocalMsg{}) // late success from the previous refresh
+	if view := m.View(); !strings.Contains(view, "cannot read the local base") ||
+		strings.Contains(view, "in sync") || strings.Contains(view, "No local changes") {
+		t.Fatalf("contradictory status after a failed scan:\n%s", view)
+	}
+	m.Update(tuiLocalMsg{seq: m.folderSeq})
+	if !strings.Contains(m.View(), "Server v6, no snapshot") {
+		t.Fatal("a snapshot of an older version cannot cover the current one")
+	}
+	m.Update(tuiRemoteMsg{seq: m.folderSeq, err: &net.DNSError{Err: "unreachable"}})
+	m.Update(tuiRemoteMsg{state: incomingCurrent}) // late server reply
+	if verdict, _ := m.statusVerdict(); !strings.Contains(verdict, "offline") {
+		t.Fatalf("verdict after a network error = %q", verdict)
+	}
+}
+
+func TestTUIRefreshDropsSupersededResults(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	m := app.testModel(t)
+	m.Update(tuiLocalMsg{conflicts: []string{"synced.conflict-host-1"}})
+	m.Update(tuiRemoteMsg{state: incomingCurrent, version: 4, folder: m.remote.folder})
+	if !strings.Contains(m.View(), "Snapshot of server v4") {
+		t.Fatal("an already synced conflict copy hid snapshot coverage")
+	}
+
+	old := tuiSnapshotsMsg{rows: m.snaps}
+	m.refreshFocused()
+	if !m.panels[tuiPanelSnapshots].loading {
+		t.Fatal("refreshing Files did not check snapshot coverage")
+	}
+	m.Update(tuiSnapshotsMsg{seq: m.snapshotSeq})
+	m.Update(old)
+	active := m.snapshotSeq
+	stale := tuiRemoteMsg{seq: m.folderSeq, state: incomingAhead, conflicts: []string{"stale.md"}}
+	m.Update(tuiFsSettledMsg{seq: m.fsSeq})
+	m.Update(stale)
+	if len(m.remote.conflicts) != 0 {
+		t.Fatal("an earlier scan published conflicts after a local edit")
+	}
+	m.Update(tuiLocalMsg{seq: m.folderSeq})
+	m.Update(tuiRemoteMsg{seq: m.folderSeq, state: incomingCurrent, version: 4, folder: m.remote.folder})
+	m.Update(tuiSnapshotsMsg{seq: m.snapshotSeq})
+	m.Update(tuiSnapshotsMsg{seq: active, rows: old.rows})
+	if !strings.Contains(m.View(), "Server v4, no snapshot") {
+		t.Fatal("an earlier response brought back a deleted snapshot")
+	}
+}
+
+func TestTUIRechecksIncomingAfterLocalChange(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	for _, state := range []incomingState{incomingCurrent, incomingAhead} {
+		m := app.testModel(t)
+		m.Update(tuiLocalMsg{})
+		// The v5 changes can be hidden by a local ignore rule.
+		m.Update(tuiRemoteMsg{state: state, version: 5, folder: folderstate.State{RemoteVersion: 4, BaseVersion: 4}})
+		m.Update(tuiFsSettledMsg{seq: m.fsSeq})
+		if m.remote.state != incomingUnknown || !m.panels[tuiPanelSnapshots].loading {
+			t.Errorf("reused a %q comparison or snapshots after the working tree changed", state)
+		}
 	}
 }
 
@@ -908,7 +1014,7 @@ func TestTUISpaceMenuActions(t *testing.T) {
 	m.setFocus(tuiPanelFiles)
 	m.handleKey(key(" "))
 	filesMenu := m.dialog.(*tuiMenu)
-	if ks := menuKeys(filesMenu); ks != "s,u,d,C,S,c,w" {
+	if ks := menuKeys(filesMenu); ks != "s,p,u,d,C,S,c,w" {
 		t.Fatalf("files menu keys = %q, want expanded folder actions", ks)
 	}
 	cmd, done := filesMenu.Update(key("s"))
@@ -930,12 +1036,15 @@ func menuKeys(m *tuiMenu) string {
 }
 
 func TestTUIConflictCopies(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
 	dir := t.TempDir()
+	h.init(dir)
 	for _, f := range []string{"a.txt", "b.txt.conflict-host-20260711", "sub/c.conflict-x-1"} {
 		writeTree(t, dir, f, "x")
 	}
-	ctx := &tuiCtx{app: &application{}, root: dir}
-	local, _ := ctx.statusCmds()
+	ctx := &tuiCtx{app: app, root: dir}
+	local, _ := ctx.statusCmds(0, nil)
 	got := local().(tuiLocalMsg)
 	if got.err != nil {
 		t.Fatal(got.err)
@@ -966,34 +1075,34 @@ func TestTUIStatusSharesScanPerRefresh(t *testing.T) {
 		t.Fatal("missing session")
 	}
 	ctx := &tuiCtx{app: app, cl: cl, mk: mk, root: replica}
-	local, remote := ctx.statusCmds()
+	local, remote := ctx.statusCmds(0, nil)
 	if got := local().(tuiLocalMsg); got.err != nil || !slices.Equal(got.conflicts, []string{path}) {
 		t.Fatalf("local status before ignore = %+v", got)
 	}
 	// A rule added between the two commands belongs to the next refresh.
 	writeTree(t, replica, ".aqtignore", path+"\n")
-	if got := remote().(tuiRemoteMsg); !got.fileLevel || !slices.Equal(got.incoming.modified, []string{path}) {
+	if got := remote().(tuiRemoteMsg); got.err != nil || got.state != incomingAhead || !slices.Equal(got.incoming.modified, []string{path}) {
 		t.Fatalf("remote status lost the original scan = %+v", got)
 	}
-	local, remote = ctx.statusCmds()
+	local, remote = ctx.statusCmds(0, nil)
 	done := make(chan tuiLocalMsg, 1)
 	go func() { done <- local().(tuiLocalMsg) }()
 	report := remote().(tuiRemoteMsg)
 	if got := <-done; got.err != nil || len(got.conflicts) != 0 {
 		t.Fatalf("local status after ignore = %+v", got)
 	}
-	if !report.fileLevel || report.incoming.total() != 0 {
+	if report.err != nil || report.state != incomingCurrent || report.incoming.total() != 0 {
 		t.Fatalf("remote status after ignore = %+v", report)
 	}
 
 	if err := os.WriteFile(folderstate.BasePath(replica), []byte("broken base"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	local, remote = ctx.statusCmds()
+	local, remote = ctx.statusCmds(0, nil)
 	if got := local().(tuiLocalMsg); got.err == nil {
 		t.Fatal("local status missed the unreadable base")
 	}
-	if got := remote().(tuiRemoteMsg); got.err != nil || got.fileLevel || got.note != "server is ahead by 1 version(s)" {
+	if got := remote().(tuiRemoteMsg); got.err == nil || got.state != incomingAhead || got.version != got.folder.RemoteVersion+1 {
 		t.Fatalf("expected the version delta despite the scan error, got %+v", got)
 	}
 }
