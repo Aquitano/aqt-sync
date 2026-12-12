@@ -21,6 +21,91 @@ import (
 	"github.com/aquitano/aqt-sync/internal/identity"
 )
 
+func TestGitRemoteOpenByID(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	var reads atomic.Int32
+	app.newE2EWithProxy(t, func(w http.ResponseWriter, r *http.Request, pass http.HandlerFunc) {
+		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/resources") {
+			reads.Add(1)
+		}
+		pass(w, r)
+	})
+	const name = "project"
+	if err := app.runRepoCreate(name, 64); err != nil {
+		t.Fatal(err)
+	}
+	id := app.gitRemoteIDForTest(t, name)
+	h := &remoteHelper{app: app, rawURL: "aqt::" + id}
+	for _, want := range []int32{2, 1} {
+		reads.Store(0)
+		remote, err := h.openRemote()
+		if err != nil {
+			t.Fatal(err)
+		}
+		remote.close()
+		if got := reads.Load(); got != want {
+			t.Fatalf("opening the same target made %d resource reads, want %d", got, want)
+		}
+	}
+
+	if err := app.runRepoCreate(id, 64); err != nil {
+		t.Fatal(err)
+	}
+	ambiguous := &remoteHelper{app: app, rawURL: id}
+	if _, err := ambiguous.openRemote(); err == nil || !strings.Contains(err.Error(), "ambiguous") {
+		t.Fatalf("a name matching another repository's id returned %v", err)
+	}
+	reads.Store(0)
+	remote := app.openRemoteForTest(t, "aqt://"+id)
+	defer remote.close()
+	if remote.res.ID != id || remote.meta.Name != name {
+		t.Fatalf("opened %q (%s), want %q (%s)", remote.meta.Name, remote.res.ID, name, id)
+	}
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("opening by id made %d resource reads, want one GET", got)
+	}
+}
+
+func TestGitRemoteIDShapedName(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	app.newE2E(t)
+	const name = "YWJjZGVmZ2g"
+	if err := app.runRepoCreate(name, 64); err != nil {
+		t.Fatal(err)
+	}
+	remote := app.openRemoteForTest(t, name)
+	remote.close()
+	if err := app.runRepoCreate("other", 64); err != nil {
+		t.Fatal(err)
+	}
+	if err := app.runRename("other", name); err != nil {
+		t.Fatal(err)
+	}
+	h := &remoteHelper{app: app, rawURL: name}
+	want := fmt.Sprintf("git remote name %q is ambiguous; use aqt://", name)
+	if _, err := h.openRemote(); err == nil || !strings.HasPrefix(err.Error(), want) {
+		t.Fatalf("opening a duplicate name returned %v", err)
+	}
+}
+
+func TestGitRemoteNamedAfterFileID(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	app.newE2E(t)
+	id := app.pushSecretFile(t, "notes.txt", "notes")
+	if err := app.runRepoCreate(id, 64); err != nil {
+		t.Fatal(err)
+	}
+	remote := app.openRemoteForTest(t, id)
+	defer remote.close()
+	if remote.res.ID == id || remote.meta.Name != id {
+		t.Fatalf("opened %q (%s), want the git remote named %q", remote.meta.Name, remote.res.ID, id)
+	}
+	exact := &remoteHelper{app: app, rawURL: "aqt://" + id}
+	if _, err := exact.openRemote(); err == nil {
+		t.Fatal("opened a file id as a Git remote")
+	}
+}
+
 func TestGitRemotePushAndClone(t *testing.T) {
 	app := &application{ctx: context.Background()}
 	if testing.Short() {
@@ -64,7 +149,7 @@ func TestGitRemotePushAndClone(t *testing.T) {
 	gitRun(t, source, "tag", "-a", "v0", "-m", "version zero", "main")
 	gitRun(t, source, "push", "origin", "refs/tags/v0")
 	tagCloneParent := t.TempDir()
-	gitRun(t, tagCloneParent, "clone", "aqt::brain", "tag-clone")
+	gitRun(t, tagCloneParent, "clone", "aqt://"+app.gitRemoteIDForTest(t, "brain"), "tag-clone")
 	tagClone := filepath.Join(tagCloneParent, "tag-clone")
 	if got, want := gitOutput(t, tagClone, "rev-parse", "refs/tags/v0^{object}"), gitOutput(t, source, "rev-parse", "refs/tags/v0^{object}"); got != want {
 		t.Fatalf("cloned annotated tag = %s, want %s", got, want)
