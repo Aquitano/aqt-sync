@@ -200,7 +200,8 @@ func (m *tuiModel) reloadPanels() tea.Cmd {
 	m.panels[tuiPanelResources].loading = true
 	m.panels[tuiPanelSnapshots].loading = true
 	if m.ctx.root != "" {
-		cmds = append(cmds, m.ctx.localStatusCmd(), m.ctx.remoteStatusCmd(), m.ctx.agentStatusCmd())
+		local, remote := m.ctx.statusCmds()
+		cmds = append(cmds, local, remote, m.ctx.agentStatusCmd())
 		m.panels[tuiPanelFiles].loading = true
 	}
 	return tea.Batch(cmds...)
@@ -468,7 +469,8 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.panels[tuiPanelFiles].loading = true
-		return m, tea.Batch(m.ctx.localStatusCmd(), m.spin.Tick)
+		local, _ := m.ctx.statusCmds()
+		return m, tea.Batch(local, m.spin.Tick)
 
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
@@ -1064,13 +1066,15 @@ func (m *tuiModel) refreshFocused() tea.Cmd {
 		if m.ctx.root == "" {
 			return m.ctx.devicesCmd()
 		}
-		return tea.Batch(m.ctx.remoteStatusCmd(), m.ctx.agentStatusCmd(), m.ctx.devicesCmd(), m.spin.Tick)
+		_, remote := m.ctx.statusCmds()
+		return tea.Batch(remote, m.ctx.agentStatusCmd(), m.ctx.devicesCmd(), m.spin.Tick)
 	case tuiPanelFiles:
 		if m.ctx.root == "" {
 			return nil
 		}
 		m.panels[tuiPanelFiles].loading = true
-		return tea.Batch(m.ctx.localStatusCmd(), m.ctx.remoteStatusCmd(), m.spin.Tick)
+		local, remote := m.ctx.statusCmds()
+		return tea.Batch(local, remote, m.spin.Tick)
 	case tuiPanelSnapshots:
 		m.panels[tuiPanelSnapshots].loading = true
 		return tea.Batch(m.ctx.snapshotsCmd(), m.spin.Tick)

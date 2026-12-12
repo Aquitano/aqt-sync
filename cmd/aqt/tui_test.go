@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +15,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/aquitano/aqt-sync/internal/folderstate"
 	"github.com/aquitano/aqt-sync/internal/identity"
 	"github.com/aquitano/aqt-sync/internal/syncengine"
 )
@@ -931,20 +932,69 @@ func menuKeys(m *tuiMenu) string {
 func TestTUIConflictCopies(t *testing.T) {
 	dir := t.TempDir()
 	for _, f := range []string{"a.txt", "b.txt.conflict-host-20260711", "sub/c.conflict-x-1"} {
-		p := filepath.Join(dir, f)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
-			t.Fatal(err)
-		}
+		writeTree(t, dir, f, "x")
 	}
-	got, err := tuiConflictCopies(dir)
+	ctx := &tuiCtx{app: &application{}, root: dir}
+	local, _ := ctx.statusCmds()
+	got := local().(tuiLocalMsg)
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	if !slices.Equal(got.conflicts, []string{"b.txt.conflict-host-20260711", "sub/c.conflict-x-1"}) {
+		t.Fatalf("conflict copies = %v", got.conflicts)
+	}
+}
+
+func TestTUIStatusSharesScanPerRefresh(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := t.TempDir(), t.TempDir()
+	h.init(origin)
+	const path = "notes.txt.conflict-host-1"
+	writeTree(t, origin, path, "before")
+	h.sync(origin)
+	h.clone(h.folderID(origin), replica)
+	writeTree(t, origin, path, "after")
+	h.sync(origin)
+
+	cl, prof, err := app.authedClient()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 {
-		t.Fatalf("conflict copies = %v, want 2 entries", got)
+	mk, ok := identity.LoadSession(prof.Name)
+	if !ok {
+		t.Fatal("missing session")
+	}
+	ctx := &tuiCtx{app: app, cl: cl, mk: mk, root: replica}
+	local, remote := ctx.statusCmds()
+	if got := local().(tuiLocalMsg); got.err != nil || !slices.Equal(got.conflicts, []string{path}) {
+		t.Fatalf("local status before ignore = %+v", got)
+	}
+	// A rule added between the two commands belongs to the next refresh.
+	writeTree(t, replica, ".aqtignore", path+"\n")
+	if got := remote().(tuiRemoteMsg); !got.fileLevel || !slices.Equal(got.incoming.modified, []string{path}) {
+		t.Fatalf("remote status lost the original scan = %+v", got)
+	}
+	local, remote = ctx.statusCmds()
+	done := make(chan tuiLocalMsg, 1)
+	go func() { done <- local().(tuiLocalMsg) }()
+	report := remote().(tuiRemoteMsg)
+	if got := <-done; got.err != nil || len(got.conflicts) != 0 {
+		t.Fatalf("local status after ignore = %+v", got)
+	}
+	if !report.fileLevel || report.incoming.total() != 0 {
+		t.Fatalf("remote status after ignore = %+v", report)
+	}
+
+	if err := os.WriteFile(folderstate.BasePath(replica), []byte("broken base"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	local, remote = ctx.statusCmds()
+	if got := local().(tuiLocalMsg); got.err == nil {
+		t.Fatal("local status missed the unreadable base")
+	}
+	if got := remote().(tuiRemoteMsg); got.err != nil || got.fileLevel || got.note != "server is ahead by 1 version(s)" {
+		t.Fatalf("expected the version delta despite the scan error, got %+v", got)
 	}
 }
 
