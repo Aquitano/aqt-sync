@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -31,6 +32,7 @@ type applyCtx struct {
 	cl         *client.Client
 	opts       syncOptions
 	base       syncengine.Manifest
+	trustBase  bool
 	local      syncengine.Manifest
 	remote     syncengine.Manifest
 	conv       crypto.ConvergenceKey
@@ -359,19 +361,19 @@ func (app *application) materializeConflictCopies(c applyCtx, actions []syncengi
 // touched, so a version conflict (another sync committed first) returns with nothing
 // half-applied on disk and the caller can re-plan cleanly. The objects these entries
 // reference were already packed and uploaded during the snapshot pass; this commits
-// only the merged manifest that roots them, and returns the version it landed as.
-func (app *application) pushMergedManifest(c applyCtx, st applyState) (int, error) {
+// only the merged manifest that roots them, and returns the committed root and version.
+func (app *application) pushMergedManifest(c applyCtx, st applyState) (folderCommit, error) {
 	manifest := manifestFrom(st.merged, c.version+1)
 	manifest.Dirs = dirsFrom(st.mergedDirs)
 	if err := rearmUploadedChunks(c.cl.CheckChunks, distinctChunkIDs(manifest.Entries), c.pushStart); err != nil {
-		return 0, err
+		return folderCommit{}, err
 	}
 	resp, err := app.putFolderUpdate(c.cl, c.conv, c.id, c.visibility, manifest, c.meta, c.ck, c.mk, c.version)
 	if err != nil {
-		return 0, err // client.ErrConflict on a stale version: retried by the caller
+		return folderCommit{}, err // client.ErrConflict on a stale version: retried by the caller
 	}
 	reclaimPacks(c.root, c.cl)
-	return resp.Version, nil
+	return resp, nil
 }
 
 // landCleanMerges writes each merged file to disk now that the root durably references
@@ -569,13 +571,31 @@ func restoreUnlockedDirs(root string) error {
 	return dirs.restore()
 }
 
-// persistSyncState records what this pass established: the new base manifest, and the
-// remote version it was reconciled against.
-func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersion int) error {
-	newBaseManifest := manifestFrom(st.newBase, c.version+1)
-	newBaseManifest.Dirs = dirsFrom(st.newBaseDirs)
-	if err := folderstate.SaveBase(c.root, app.profile, newBaseManifest); err != nil {
-		return err
+func sameTreeEntry(a, b syncengine.Entry) bool {
+	return a.Path == b.Path && a.Mode == b.Mode && a.Size == b.Size && a.Hash == b.Hash && a.Link == b.Link &&
+		a.InlineAlg == b.InlineAlg && bytes.Equal(a.Inline, b.Inline) && slices.EqualFunc(a.Chunks, b.Chunks, sameChunk)
+}
+
+func sameBaseEntries(a, b syncengine.Manifest) bool {
+	return slices.Equal(a.Dirs, b.Dirs) && slices.EqualFunc(a.Entries, b.Entries, func(a, b syncengine.Entry) bool {
+		return a.MTime == b.MTime && sameTreeEntry(a, b)
+	})
+}
+
+// The final base includes converged paths and local mtimes even when no actions
+// were planned. Only a complete match with the committed tree permits reuse:
+// partial directions, ignored paths and late conflicts can all leave gaps.
+func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersion int, root *crypto.Chunk) error {
+	next := manifestFrom(st.newBase, syncedVersion)
+	next.Dirs = dirsFrom(st.newBaseDirs)
+	if maps.Equal(st.newBaseDirs, st.mergedDirs) && maps.EqualFunc(st.newBase, st.merged, sameTreeEntry) {
+		next.ReconciledRoot = root
+	}
+	newRoot := next.ReconciledRoot != nil && !sameTreeRoot(c.base.ReconciledRoot, next.ReconciledRoot)
+	if !c.trustBase || c.base.LegacyBase || newRoot || !sameBaseEntries(c.base, next) {
+		if err := folderstate.SaveBase(c.root, app.profile, next); err != nil {
+			return err
+		}
 	}
 	folderstate.RecordRemoteVersion(c.root, syncedVersion)
 	return nil
@@ -638,13 +658,13 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 		return err
 	}
 
-	syncedVersion := c.version
+	syncedVersion, syncedRoot := c.version, c.remote.ReconciledRoot
 	if push && remoteChanged {
-		version, err := app.pushMergedManifest(c, st)
+		commit, err := app.pushMergedManifest(c, st)
 		if err != nil {
 			return err
 		}
-		syncedVersion = version
+		syncedVersion, syncedRoot = commit.Version, &commit.root
 	}
 
 	landedMerges, mergeConflicts, err := landCleanMerges(c, cleanMerges, st.newBase)
@@ -673,7 +693,7 @@ func (app *application) applySync(c applyCtx, actions []syncengine.Action, dirAc
 	if err := syncParents(c.root, work.touchedPaths(mergedPaths)); err != nil {
 		return err
 	}
-	if err := app.persistSyncState(c, st, syncedVersion); err != nil {
+	if err := app.persistSyncState(c, st, syncedVersion, syncedRoot); err != nil {
 		return err
 	}
 	app.summarize(files.uploads, work.downloads, work.localDeletes, mergedPaths)

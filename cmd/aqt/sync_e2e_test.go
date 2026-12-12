@@ -779,11 +779,21 @@ func TestSyncDedupHoldsOnResync(t *testing.T) {
 		t.Fatal("first sync of a chunked file should have uploaded at least one pack")
 	}
 
-	// A second sync with nothing changed must upload no new packs.
+	before := readTree(t, origin, ".aqt/base.json")
 	h.sync(origin)
 	if got := h.countPacks(); got != afterFirst {
 		t.Fatalf("no-op re-sync changed pack count: %d -> %d (dedup did not hold)", afterFirst, got)
 	}
+	if readTree(t, origin, ".aqt/base.json") != before {
+		t.Fatal("no-op sync rewrote the sealed base")
+	}
+
+	touched := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(filepath.Join(origin, "notes.txt"), touched, touched); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(origin)
+	app.assertScanReadsNothing(t, origin)
 
 	// A fresh clone reconstructs the chunked file exactly, fetching from packs.
 	replica := t.TempDir()
@@ -792,6 +802,34 @@ func TestSyncDedupHoldsOnResync(t *testing.T) {
 		t.Fatal("clone did not reconstruct the chunked file from packs")
 	}
 	assertTreeEqual(t, origin, replica)
+}
+
+// Two matching additions plan no transfer, but must enter the base so a later
+// remote deletion stays pending across a push-only commit and then lands.
+func TestSyncPushOnlyKeepsRemoteDeletionPending(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	a, b := t.TempDir(), t.TempDir()
+	h.init(a)
+	h.sync(a)
+	h.clone(h.folderID(a), b)
+	for _, root := range []string{a, b} {
+		writeTree(t, root, "notes/same.md", "same")
+		h.sync(root)
+	}
+	removeTree(t, a, "notes/same.md")
+	removeTree(t, a, "notes")
+	h.sync(a)
+
+	writeTree(t, b, "mine.md", "local")
+	h.syncOpts(b, syncOptions{pushOnly: true})
+	if got := readTree(t, b, "notes/same.md"); got != "same" {
+		t.Fatalf("push-only changed the local copy to %q", got)
+	}
+	h.sync(b)
+	assertAbsent(t, b, "notes")
+	h.sync(a)
+	assertTreeEqual(t, a, b)
 }
 
 // TestSyncRefusesMissingBase checks that a sync with no base must refuse rather

@@ -209,6 +209,7 @@ func TestLoadBaseReadsLegacyJSONEnvelope(t *testing.T) {
 	if err != nil || !exists {
 		t.Fatalf("legacy envelope: exists=%v err=%v", exists, err)
 	}
+	want.LegacyBase = true
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("legacy round-trip mismatch:\n got %+v\nwant %+v", got, want)
 	}
