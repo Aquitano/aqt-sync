@@ -582,13 +582,31 @@ func sameBaseEntries(a, b syncengine.Manifest) bool {
 	})
 }
 
+func (st applyState) baseMatchesTree() bool {
+	// Sealing creates missing parents. Both flat maps can omit a directory
+	// while retaining an ignored file inside it.
+	hasParent := func(p string) bool {
+		i := strings.LastIndexByte(p, '/')
+		if i < 0 {
+			return true
+		}
+		_, ok := st.newBaseDirs[p[:i]]
+		return ok
+	}
+	return maps.EqualFunc(st.newBaseDirs, st.mergedDirs, func(a, b syncengine.DirEntry) bool {
+		return a == b && hasParent(a.Path)
+	}) && maps.EqualFunc(st.newBase, st.merged, func(a, b syncengine.Entry) bool {
+		return sameTreeEntry(a, b) && hasParent(a.Path)
+	})
+}
+
 // The final base includes converged paths and local mtimes even when no actions
 // were planned. Only a complete match with the committed tree permits reuse:
 // partial directions, ignored paths and late conflicts can all leave gaps.
 func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersion int, root *crypto.Chunk) error {
 	next := manifestFrom(st.newBase, syncedVersion)
 	next.Dirs = dirsFrom(st.newBaseDirs)
-	if maps.Equal(st.newBaseDirs, st.mergedDirs) && maps.EqualFunc(st.newBase, st.merged, sameTreeEntry) {
+	if st.baseMatchesTree() {
 		next.ReconciledRoot = root
 	}
 	newRoot := next.ReconciledRoot != nil && !sameTreeRoot(c.base.ReconciledRoot, next.ReconciledRoot)
