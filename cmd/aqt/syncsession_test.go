@@ -11,8 +11,39 @@ import (
 	"testing"
 
 	"github.com/aquitano/aqt-sync/internal/api"
+	"github.com/aquitano/aqt-sync/internal/crypto"
 	"github.com/aquitano/aqt-sync/internal/folderstate"
+	"github.com/aquitano/aqt-sync/internal/syncengine"
 )
+
+func TestRemoteTreeReuseChecksWholeRoot(t *testing.T) {
+	t.Setenv("AQT_NO_NODE_CACHE", "1")
+	var conv crypto.ConvergenceKey
+	var ck crypto.ContentKey
+	m := syncengine.Manifest{Entries: []syncengine.Entry{{Path: "a", Size: 1, Inline: []byte("a")}}}
+	root, _, err := syncengine.SealTree(m, conv, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ReconciledRoot = &root.Root
+	base := baseTree{manifest: m, conv: &conv}
+	open := func(r syncengine.TreeRoot) error {
+		blob, err := syncengine.SealTreeRoot(r, ck, "folder")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = openRemoteTreeReusingBase(nil, blob, ck, "folder", &base)
+		return err
+	}
+	if err := open(root); err != nil || base.nodes != nil {
+		t.Fatalf("matching root sealed %d nodes, error %v", len(base.nodes), err)
+	}
+	bad := root
+	bad.Root.Len++
+	if err := open(bad); err == nil {
+		t.Fatal("reused a root with the right id but an invalid length")
+	}
+}
 
 // TestRequireTreeFolder pins the server-truth routing: a pre-tree folder is refused
 // rather than reconciled as an empty chunked manifest (the silent tree-wipe), and a

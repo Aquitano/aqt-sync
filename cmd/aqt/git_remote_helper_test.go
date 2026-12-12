@@ -101,14 +101,14 @@ func TestValidGitOID(t *testing.T) {
 }
 
 func TestGitRemoteTarget(t *testing.T) {
-	if got, err := gitRemoteTarget("aqt::brain"); err != nil || got != "brain" {
+	if got, exact, err := gitRemoteTarget("aqt::brain"); err != nil || exact || got != "brain" {
 		t.Fatalf("target = %q err=%v", got, err)
 	}
-	if got, err := gitRemoteTarget("brain"); err != nil || got != "brain" {
+	if got, exact, err := gitRemoteTarget("brain"); err != nil || exact || got != "brain" {
 		t.Fatalf("Git-stripped target = %q err=%v", got, err)
 	}
-	for _, raw := range []string{"https://example.com", "aqt::"} {
-		if _, err := gitRemoteTarget(raw); err == nil {
+	for _, raw := range []string{"https://example.com", "aqt::", "aqt://", "aqt://host/path", "aqt://YWJjZGVmZ2g#fragment"} {
+		if _, _, err := gitRemoteTarget(raw); err == nil {
 			t.Fatalf("gitRemoteTarget(%q) succeeded", raw)
 		}
 	}

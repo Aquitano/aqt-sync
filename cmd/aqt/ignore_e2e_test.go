@@ -58,6 +58,23 @@ func TestNewIgnoreRuleKeepsTrackedPathElsewhere(t *testing.T) {
 	}
 }
 
+func TestCompareImplicitParentOfIgnoredFile(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	root := t.TempDir()
+	h.init(root)
+	writeTree(t, root, "d/file", "ignored")
+	h.sync(root)
+
+	writeTree(t, root, ".aqtignore", "/d/file\n")
+	removeTree(t, root, "d/file")
+	removeTree(t, root, "d")
+	h.sync(root)
+	if got := app.mustCompare(t, root, nil); !strings.Contains(got, "D  d/") {
+		t.Fatalf("remote comparison lost the parent of an ignored file:\n%s", got)
+	}
+}
+
 // A device that ignores a synced path keeps its own copy. An edit and a delete from a
 // device that still syncs the path change the server and never the ignoring device's
 // file.

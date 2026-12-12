@@ -64,6 +64,11 @@ server or credential; the helper uses the active aqt profile and cached unlocked
 session. Headless jobs must log in and retain a valid session first — the helper does
 not prompt when Git invokes it without a terminal.
 
+Use `git clone aqt://<id>` to open a Git remote directly without listing the
+account's resources. With `aqt::<name-or-id>` the helper checks for a unique
+match first, since one repository's name can equal another repository's id.
+It reuses the resolved id for the rest of that Git command.
+
 ## Daily operation
 
 Normal Git commands work:

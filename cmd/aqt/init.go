@@ -115,7 +115,8 @@ func (app *application) runInit(dir string, gitChoice *bool) error {
 		return err
 	}
 
-	if err := commitInitState(abs, prof, resp, manifest); err != nil {
+	manifest.ReconciledRoot = &resp.root
+	if err := commitInitState(abs, prof, resp.PutResourceResponse, manifest); err != nil {
 		// The resource was just created and nothing references it yet; deleting it
 		// keeps a failed init side-effect-free instead of leaving an orphan the
 		// user cannot see locally.

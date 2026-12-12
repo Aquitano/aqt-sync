@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -45,6 +46,7 @@ type remoteHelper struct {
 
 	remoteName   string
 	rawURL       string
+	resolvedID   string
 	in           io.Reader
 	out          *bufio.Writer
 	errOut       io.Writer
@@ -55,7 +57,6 @@ type remoteHelper struct {
 
 type openedGitRemote struct {
 	client *client.Client
-	item   api.ResourceListItem
 	res    api.GetResourceResponse
 	meta   api.Metadata
 	root   gitremote.RefsRoot
@@ -418,7 +419,7 @@ func (h *remoteHelper) compact(explicit bool) (compacted bool, before, generatio
 			remote.close()
 			return false, before, generation, nil
 		}
-		local, err := localGitRefs(h.remoteName, remote.item.ID, remote.meta.Name)
+		local, err := localGitRefs(h.remoteName, remote.res.ID, remote.meta.Name)
 		if err != nil {
 			remote.close()
 			return false, 0, 0, err
@@ -549,7 +550,7 @@ func (s localRefSet) bundleRefs(remote map[string]string) []string {
 	return refs
 }
 
-func localGitRefs(remoteName string, remoteTargets ...string) (localRefSet, error) {
+func localGitRefs(remoteName, id, repoName string) (localRefSet, error) {
 	output, err := gitCommandOutput("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/remotes")
 	if err != nil {
 		return localRefSet{}, err
@@ -569,7 +570,7 @@ func localGitRefs(remoteName string, remoteTargets ...string) (localRefSet, erro
 		}
 		rest := strings.TrimPrefix(name, "refs/remotes/")
 		trackingRemote, branch, ok := strings.Cut(rest, "/")
-		if !ok || branch == "HEAD" || !gitRemoteMatches(trackingRemote, remoteName, remoteTargets) {
+		if !ok || branch == "HEAD" || !gitRemoteMatches(trackingRemote, remoteName, id, repoName) {
 			continue
 		}
 		canonical := "refs/heads/" + branch
@@ -578,7 +579,7 @@ func localGitRefs(remoteName string, remoteTargets ...string) (localRefSet, erro
 	return set, nil
 }
 
-func gitRemoteMatches(name, hintedName string, targets []string) bool {
+func gitRemoteMatches(name, hintedName, id, repoName string) bool {
 	if name == hintedName {
 		return true
 	}
@@ -586,11 +587,11 @@ func gitRemoteMatches(name, hintedName string, targets []string) bool {
 	if err != nil {
 		return false
 	}
-	target, err := gitRemoteTarget(rawURL)
+	target, exact, err := gitRemoteTarget(rawURL)
 	if err != nil {
 		return false
 	}
-	return slices.Contains(targets, target)
+	return target == id || (!exact && target == repoName)
 }
 
 func buildAndUploadFullBundle(cl *client.Client, key crypto.ContentKey, root gitremote.RefsRoot, refs []string) (gitremote.BundleRef, error) {
@@ -927,60 +928,88 @@ func (h *remoteHelper) openRemote() (*openedGitRemote, error) {
 		return nil, errSessionRequired
 	}
 	defer mk.Wipe()
-	target, err := gitRemoteTarget(h.rawURL)
+	// Git lists refs before a fetch or push. Pin that resolution for this
+	// invocation, but fetch and authenticate the latest root on every retry.
+	if h.resolvedID != "" {
+		return openGitRemoteByID(cl, mk, h.resolvedID)
+	}
+	target, exact, err := gitRemoteTarget(h.rawURL)
 	if err != nil {
 		return nil, err
 	}
+	if exact {
+		return openGitRemoteByID(cl, mk, target)
+	}
+	// A bare target can name another repository even when it is a valid id.
 	items, err := cl.ListResources()
 	if err != nil {
 		return nil, err
 	}
-	var matches []api.ResourceListItem
-	var metas []api.Metadata
+	var id string
 	for _, item := range gitRemoteItems(items) {
 		meta, ok := openMetadata(item, mk)
-		if !ok || meta.Kind != api.KindGitRemote {
+		if !ok || meta.Kind != api.KindGitRemote || (item.ID != target && meta.Name != target) {
 			continue
 		}
-		if item.ID == target || meta.Name == target {
-			matches = append(matches, item)
-			metas = append(metas, meta)
+		if id != "" {
+			return nil, fmt.Errorf("git remote name %q is ambiguous; use aqt://%s", target, id)
 		}
+		id = item.ID
 	}
-	if len(matches) == 0 {
+	if id == "" {
 		return nil, fmt.Errorf("git remote %q not found", target)
 	}
-	if len(matches) > 1 {
-		return nil, fmt.Errorf("git remote name %q is ambiguous; use aqt::%s", target, matches[0].ID)
+	remote, err := openGitRemoteByID(cl, mk, id)
+	if err == nil {
+		h.resolvedID = id
 	}
-	item := matches[0]
-	res, err := cl.GetResource(item.ID)
-	if err != nil {
-		return nil, err
-	}
-	if item.WrappedKey == nil {
-		return nil, errors.New("git remote has no owner key")
-	}
-	key, err := crypto.UnwrapKey(*item.WrappedKey, [crypto.KeySize]byte(mk))
-	if err != nil {
-		return nil, err
-	}
-	root, err := gitremote.OpenRefsRoot(res.Blob, key, item.ID)
-	if err != nil {
-		key.Wipe()
-		return nil, fmt.Errorf("open git remote root: %w", err)
-	}
-	return &openedGitRemote{client: cl, item: item, res: res, meta: metas[0], root: root, key: key}, nil
+	return remote, err
 }
 
-func gitRemoteTarget(rawURL string) (string, error) {
+func openGitRemoteByID(cl *client.Client, mk crypto.MasterKey, id string) (*openedGitRemote, error) {
+	res, err := cl.GetResource(id)
+	if err != nil {
+		return nil, err
+	}
+	if res.CompactAt <= 0 {
+		return nil, client.ErrNotFound
+	}
+	owned, err := openOwnedResource(res, mk)
+	if errors.Is(err, errNoOwnerKey) {
+		return nil, errors.New("git remote has no owner key")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if owned.meta.Kind != api.KindGitRemote {
+		owned.ck.Wipe()
+		return nil, client.ErrNotFound
+	}
+	root, err := gitremote.OpenRefsRoot(res.Blob, owned.ck, res.ID)
+	if err != nil {
+		owned.ck.Wipe()
+		return nil, fmt.Errorf("open git remote root: %w", err)
+	}
+	return &openedGitRemote{client: cl, res: res, meta: owned.meta, root: root, key: owned.ck}, nil
+}
+
+func gitRemoteTarget(rawURL string) (target string, exact bool, err error) {
+	if id, ok := strings.CutPrefix(rawURL, "aqt://"); ok {
+		const idBytes = 8 // Resource ids use newID(8) on the server.
+		if len(id) == base64.RawURLEncoding.EncodedLen(idBytes) {
+			if decoded, err := base64.RawURLEncoding.Strict().DecodeString(id); err == nil && len(decoded) == idBytes {
+				return id, true, nil
+			}
+		}
+		return "", false, errors.New("invalid aqt git resource id")
+	}
 	// Git strips the "aqt::" transport prefix before invoking git-remote-aqt;
 	// direct invocations of the hidden command may still carry the full spelling.
-	target := strings.TrimPrefix(rawURL, "aqt::")
+	target = strings.TrimPrefix(rawURL, "aqt::")
 	if target == "" || strings.Contains(target, "://") {
-		return "", fmt.Errorf("invalid aqt git remote target %q (want aqt::<name-or-id>)", rawURL)
+		return "", false, fmt.Errorf("invalid aqt git remote target %q (want aqt::<name-or-id> or aqt://<id>)", rawURL)
 	}
-	return target, nil
+	return target, false, nil
 }
 
 // allObjectsPresent reports whether every tip is in present. A bundle with no tips
