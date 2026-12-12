@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,9 +17,11 @@ import (
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/aquitano/aqt-sync/internal/api"
 	"github.com/aquitano/aqt-sync/internal/cliutil"
+	"github.com/aquitano/aqt-sync/internal/folderstate"
 	"github.com/aquitano/aqt-sync/internal/syncengine"
 )
 
@@ -68,16 +71,17 @@ type tuiModel struct {
 	panels [tuiPanelCount]tuiPanel
 
 	// loaded data (panels render from these)
-	folderID  string
-	local     changeSet
-	conflicts []string
-	remote    tuiRemoteMsg
-	remoteOK  bool
-	resources []lsRow
-	snaps     []snapshotRow
-	devices   []api.Device
-	devErr    error
-	agent     tuiAgentMsg
+	folderSeq   int
+	snapshotSeq int
+	local       changeSet
+	conflicts   []string
+	skipped     []syncengine.SkippedPath
+	remote      tuiRemoteMsg
+	resources   []lsRow
+	snaps       []snapshotRow
+	devices     []api.Device
+	devErr      error
+	agent       tuiAgentMsg
 
 	// on-demand snapshot diff, keyed by snapshot id
 	diffFor string
@@ -109,6 +113,7 @@ type tuiModel struct {
 	execCh    chan tea.Msg
 	execCmd   *exec.Cmd
 	execTitle string
+	preview   bool
 	// execCanceled records that the running action was stopped by the user, so
 	// its non-zero exit reads as "canceled" rather than a failure.
 	execCanceled bool
@@ -158,15 +163,18 @@ func (m *tuiModel) toastStyled(s string, style lipgloss.Style) tea.Cmd {
 	return tea.Tick(m.toastTTL, func(time.Time) tea.Msg { return tuiToastExpiredMsg{seq: seq} })
 }
 
-func newTUIModel(ctx *tuiCtx, folderID string, fsEvents <-chan struct{}) *tuiModel {
-	m := &tuiModel{ctx: ctx, folderID: folderID, fsEvents: fsEvents, focus: tuiPanelFiles, logFollow: true, toastTTL: defaultToastTTL}
+func newTUIModel(ctx *tuiCtx, folder folderstate.State, fsEvents <-chan struct{}) *tuiModel {
+	m := &tuiModel{ctx: ctx, fsEvents: fsEvents, focus: tuiPanelFiles, logFollow: true, toastTTL: defaultToastTTL}
+	m.remote.folder = folder
 	if ctx.root == "" {
 		m.focus = tuiPanelResources
 	}
 	m.spin = spinner.New(spinner.WithSpinner(spinner.MiniDot), spinner.WithStyle(tuiStyleAccent))
 	m.panels[tuiPanelStatus].title = "Status"
 	m.panels[tuiPanelFiles].title = "Files"
+	m.panels[tuiPanelFiles].loading = ctx.root != ""
 	m.panels[tuiPanelSnapshots].title = "Snapshots"
+	m.panels[tuiPanelSnapshots].loading = true
 	m.panels[tuiPanelResources].title = "Resources"
 	m.unlockIn = textinput.New()
 	m.unlockIn.Placeholder = "passphrase"
@@ -196,15 +204,36 @@ func (m *tuiModel) initialLoads() tea.Cmd {
 // reloadPanels refreshes every data panel: the initial load, and again after
 // each action (which may have moved data on both sides).
 func (m *tuiModel) reloadPanels() tea.Cmd {
-	cmds := []tea.Cmd{m.ctx.resourcesCmd(), m.ctx.snapshotsCmd(), m.ctx.devicesCmd(), m.spin.Tick}
+	cmds := []tea.Cmd{m.ctx.resourcesCmd(), m.ctx.devicesCmd(), m.spin.Tick}
 	m.panels[tuiPanelResources].loading = true
-	m.panels[tuiPanelSnapshots].loading = true
 	if m.ctx.root != "" {
-		local, remote := m.ctx.statusCmds()
-		cmds = append(cmds, local, remote, m.ctx.agentStatusCmd())
-		m.panels[tuiPanelFiles].loading = true
+		cmds = append(cmds, m.checkFolder(), m.ctx.agentStatusCmd())
+	} else {
+		cmds = append(cmds, m.checkSnapshots())
 	}
 	return tea.Batch(cmds...)
+}
+
+func (m *tuiModel) checkFolder() tea.Cmd {
+	m.remote = tuiRemoteMsg{folder: m.remote.folder}
+	snapshots := m.checkSnapshots()
+	local, remote := m.folderChecks(nil)
+	return tea.Batch(local, remote, snapshots)
+}
+
+func (m *tuiModel) folderChecks(cached *folderstate.State) (local, remote tea.Cmd) {
+	m.folderSeq++
+	m.panels[tuiPanelFiles].loading = true
+	m.rebuildStatusPanel()
+	m.refreshMain()
+	return m.ctx.statusCmds(m.folderSeq, cached)
+}
+
+func (m *tuiModel) checkSnapshots() tea.Cmd {
+	m.snapshotSeq++
+	m.panels[tuiPanelSnapshots].loading = true
+	m.rebuildStatusPanel()
+	return m.ctx.snapshotsCmd(m.snapshotSeq)
 }
 
 func (m *tuiModel) busy() bool {
@@ -224,11 +253,13 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
-		first := m.w == 0
+		offset := m.vp.YOffset
 		m.w, m.h = msg.Width, msg.Height
-		m.vp.Width, m.vp.Height = m.mainWidth()-2, m.h-3
-		if first {
-			m.refreshMain() // later resizes keep content and scroll position
+		m.vp.Width, m.vp.Height = max(1, m.mainWidth()-2), max(1, m.h-3)
+		m.rebuildSnapshotsPanel()
+		m.refreshMain()
+		if m.mainTab != tuiTabLog || !m.logFollow {
+			m.vp.SetYOffset(offset)
 		}
 		return m, nil
 
@@ -258,11 +289,12 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.initialLoads()
 
 	case tuiLocalMsg:
+		if msg.seq != m.folderSeq {
+			return m, nil
+		}
 		m.panels[tuiPanelFiles].loading = false
 		m.panels[tuiPanelFiles].err = msg.err
-		if msg.err == nil {
-			m.local, m.conflicts = msg.changes, msg.conflicts
-		}
+		m.local, m.conflicts, m.skipped = msg.changes, msg.conflicts, msg.skipped
 		m.retireComparison()
 		m.rebuildFilesPanel()
 		m.rebuildStatusPanel()
@@ -270,7 +302,10 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tuiRemoteMsg:
-		m.remote, m.remoteOK = msg, true
+		if msg.seq != m.folderSeq {
+			return m, nil
+		}
+		m.remote = msg
 		m.rebuildFilesPanel()
 		m.rebuildStatusPanel()
 		m.refreshMain()
@@ -287,12 +322,14 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case tuiSnapshotsMsg:
+		if msg.seq != m.snapshotSeq {
+			return m, nil
+		}
 		m.panels[tuiPanelSnapshots].loading = false
 		m.panels[tuiPanelSnapshots].err = msg.err
-		if msg.err == nil {
-			m.snaps = msg.rows
-		}
+		m.snaps = msg.rows
 		m.rebuildSnapshotsPanel()
+		m.rebuildStatusPanel()
 		m.refreshMain()
 		return m, nil
 
@@ -304,6 +341,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tuiAgentMsg:
 		m.agent = msg
 		m.rebuildStatusPanel()
+		m.refreshMain()
 		return m, nil
 
 	case tuiStartDiffMsg:
@@ -366,6 +404,7 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.toast("an action is already running — see the log (@)")
 		}
 		m.execBusy = true
+		m.preview = len(msg.sub) > 0 && msg.sub[0] == "sync" && slices.Contains(msg.sub, "--dry-run")
 		// Stamped here, not on Started: a subprocess that fails to start reports
 		// Done without ever reporting Started, and a zero execStart would render
 		// the elapsed time as seconds-since-the-epoch.
@@ -403,6 +442,9 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			toast = m.toast(note)
 		case msg.exit == 0:
 			note = tuiExitNote(msg.exit)
+			if m.preview {
+				note = "preview complete"
+			}
 			m.appendLog(tuiStyleAdd.Render("✓ "+note) + elapsed)
 			toast = m.toastStyled(note, tuiStyleAdd)
 		case msg.exit == exitDeferred:
@@ -468,9 +510,18 @@ func (m *tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.seq != m.fsSeq || m.execBusy || m.ctx.root == "" {
 			return m, nil
 		}
-		m.panels[tuiPanelFiles].loading = true
-		local, _ := m.ctx.statusCmds()
+		if m.remote.needsRefreshAfterEdit() {
+			return m, tea.Batch(m.checkFolder(), m.spin.Tick)
+		}
+		cached := m.remote.folder
+		local, _ := m.folderChecks(&cached)
 		return m, tea.Batch(local, m.spin.Tick)
+
+	case tuiFolderChangedMsg:
+		if msg.seq != m.folderSeq {
+			return m, nil
+		}
+		return m, tea.Batch(m.checkFolder(), m.spin.Tick)
 
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
@@ -538,6 +589,11 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	if msg.String() == "?" {
+		m.dialog = &tuiHelp{panel: m.focus, tracked: m.ctx.root != ""}
+		return m, nil
+	}
+
 	if m.mainFocus {
 		switch msg.String() {
 		case "esc", "h":
@@ -581,9 +637,6 @@ func (m *tuiModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q":
 		return m.quitOrConfirm()
-	case "?":
-		m.dialog = &tuiHelp{tracked: m.ctx.root != ""}
-		return m, nil
 	case "1", "2", "3", "4":
 		m.setFocus(tuiPanelID(int(msg.String()[0] - '1')))
 		return m, nil
@@ -813,6 +866,7 @@ func (m *tuiModel) filesActions() []tuiMenuOption {
 	}
 	return []tuiMenuOption{
 		{key: "s", label: "sync (two-way)", cmd: m.syncCmd()},
+		{key: "p", label: "preview next sync (dry run)", cmd: m.previewCmd()},
 		{key: "u", label: "push local changes only", cmd: tuiRequestExec("sync", m.ctx.root, "--push-only")},
 		{key: "d", label: "pull remote changes only", cmd: tuiRequestExec("sync", m.ctx.root, "--pull-only")},
 		{key: "C", label: "compare working tree with remote (read-only)", cmd: tuiStartCompare()},
@@ -824,11 +878,13 @@ func (m *tuiModel) filesActions() []tuiMenuOption {
 
 func (m *tuiModel) syncCmd() tea.Cmd { return tuiRequestExec("sync", m.ctx.root) }
 
+func (m *tuiModel) previewCmd() tea.Cmd { return tuiRequestExec("sync", m.ctx.root, "--dry-run") }
+
 func (m *tuiModel) syncOptionsDialog() tuiDialog {
 	root := m.ctx.root
 	return &tuiMenu{title: "Sync options", options: []tuiMenuOption{
 		{key: "s", label: "sync (two-way)", cmd: m.syncCmd()},
-		{key: "d", label: "dry-run — plan only, change nothing", cmd: tuiRequestExec("sync", root, "--dry-run")},
+		{key: "d", label: "preview next sync (dry run)", cmd: m.previewCmd()},
 		{key: "c", label: "sync, keep conflict copies (conflicts=copy)", cmd: tuiRequestExec("sync", root, "--conflicts=copy")},
 		{key: "u", label: "push only", cmd: tuiRequestExec("sync", root, "--push-only")},
 		{key: "l", label: "pull only", cmd: tuiRequestExec("sync", root, "--pull-only")},
@@ -850,7 +906,7 @@ func (m *tuiModel) syncOptionsDialog() tuiDialog {
 
 func (m *tuiModel) checkpointDialog() tuiDialog {
 	root := m.ctx.root
-	return tuiNewInput("Checkpoint", "name (e.g. before-refactor)", func(name string) tea.Cmd {
+	return tuiNewInput("Checkpoint of the server version", "name (e.g. before-refactor)", func(name string) tea.Cmd {
 		return tuiRequestExec("checkpoint", name, root)
 	})
 }
@@ -896,7 +952,7 @@ func (m *tuiModel) selectedSnapshot() *snapshotRow {
 
 func (m *tuiModel) newSnapshotDialog() tuiDialog {
 	root := m.ctx.root
-	in := tuiNewInput("New snapshot", "label (optional)", func(label string) tea.Cmd {
+	in := tuiNewInput("Snapshot of the server version", "label (optional)", func(label string) tea.Cmd {
 		args := []string{"snapshot", "create", root}
 		if label != "" {
 			args = append(args, label)
@@ -1066,18 +1122,14 @@ func (m *tuiModel) refreshFocused() tea.Cmd {
 		if m.ctx.root == "" {
 			return m.ctx.devicesCmd()
 		}
-		_, remote := m.ctx.statusCmds()
-		return tea.Batch(remote, m.ctx.agentStatusCmd(), m.ctx.devicesCmd(), m.spin.Tick)
+		return tea.Batch(m.checkFolder(), m.ctx.agentStatusCmd(), m.ctx.devicesCmd(), m.spin.Tick)
 	case tuiPanelFiles:
 		if m.ctx.root == "" {
 			return nil
 		}
-		m.panels[tuiPanelFiles].loading = true
-		local, remote := m.ctx.statusCmds()
-		return tea.Batch(local, remote, m.spin.Tick)
+		return tea.Batch(m.checkFolder(), m.spin.Tick)
 	case tuiPanelSnapshots:
-		m.panels[tuiPanelSnapshots].loading = true
-		return tea.Batch(m.ctx.snapshotsCmd(), m.spin.Tick)
+		return tea.Batch(m.checkSnapshots(), m.spin.Tick)
 	case tuiPanelResources:
 		m.panels[tuiPanelResources].loading = true
 		return tea.Batch(m.ctx.resourcesCmd(), m.spin.Tick)
@@ -1094,104 +1146,15 @@ func (m *tuiModel) rebuildAll() {
 	m.rebuildResourcesPanel()
 }
 
-// statusVerdict distills the folder's sync state into one severity-colored line:
-// conflicts first, then pending work up/down, then a server problem, then clean.
-// It stays honest before the first server reply by showing only what the local
-// scan already knows.
-func (m *tuiModel) statusVerdict() (string, lipgloss.Style) {
-	localN := m.local.total()
-	conflictN := len(m.conflicts)
-	incomingN := 0
-	if m.remoteOK && m.remote.fileLevel {
-		incomingN = m.remote.incoming.total()
-	}
-	// Without an entry-level breakdown (no base, or the incoming diff failed) the
-	// remote half reports only a version delta, so any note other than the
-	// up-to-date one means the server holds more.
-	coarseAhead := m.remoteOK && m.remote.err == nil && !m.remote.stale &&
-		!m.remote.fileLevel && m.remote.note != "up to date with the server"
-
-	if conflictN > 0 {
-		noun := "conflict copies"
-		if conflictN == 1 {
-			noun = "conflict copy"
-		}
-		return fmt.Sprintf("! %d %s to resolve", conflictN, noun), tuiStyleConflict
-	}
-
-	if localN > 0 || incomingN > 0 || coarseAhead {
-		var parts []string
-		if localN > 0 {
-			parts = append(parts, fmt.Sprintf("%d up", localN))
-		}
-		switch {
-		case incomingN > 0:
-			parts = append(parts, fmt.Sprintf("%d down", incomingN))
-		case coarseAhead:
-			parts = append(parts, "server ahead")
-		}
-		return "● needs sync — " + strings.Join(parts, " · "), tuiStyleMod
-	}
-
-	if !m.remoteOK {
-		return "… checking server", tuiStyleDim
-	}
-	if m.remote.err != nil || m.remote.stale {
-		return "! " + m.remote.note, tuiStyleErr
-	}
-	return "✓ in sync", tuiStyleAdd
-}
-
-func (m *tuiModel) rebuildStatusPanel() {
-	var rows []tuiRow
-	if m.ctx.root != "" {
-		verdict, vstyle := m.statusVerdict()
-		rows = append(rows,
-			tuiRow{body: verdict, bodyStyle: vstyle, tag: "account"},
-			tuiRow{body: tuiAbbrevHome(m.ctx.root), bodyStyle: tuiStyleTitle, tag: "account"},
-			tuiRow{body: "aqt://" + m.folderID, bodyStyle: tuiStyleDim, tag: "account"},
-		)
-		fresh := "checking the server…"
-		style := tuiStyleDim
-		if m.remoteOK {
-			fresh = m.remote.note
-			switch {
-			case m.remote.stale, m.remote.err != nil:
-				style = tuiStyleErr
-			case m.remote.incoming.total() > 0:
-				style = tuiStyleMod
-			default:
-				style = tuiStyleAdd
-			}
-		}
-		rows = append(rows, tuiRow{body: fresh, bodyStyle: style, tag: "account"})
-		ag := "watch agent: not running"
-		agStyle := tuiStyleDim
-		if m.agent.running {
-			ag = fmt.Sprintf("watch agent: running (pid %d)", m.agent.pid)
-			agStyle = tuiStyleAdd
-		}
-		rows = append(rows, tuiRow{body: ag, bodyStyle: agStyle, tag: "account"})
-	} else {
-		rows = append(rows,
-			tuiRow{body: "not inside a tracked folder", bodyStyle: tuiStyleDim, tag: "account"},
-			tuiRow{body: "aqt init <dir> to track one", bodyStyle: tuiStyleDim, tag: "account"},
-		)
-	}
-	rows = append(rows, tuiRow{
-		body:      m.ctx.prof.Email + " @ " + m.ctx.prof.Server,
-		bodyStyle: tuiStyleDim,
-		tag:       "account",
-	})
-	m.panels[tuiPanelStatus].list.setRows(rows)
-}
-
 func (m *tuiModel) rebuildFilesPanel() {
 	var rows []tuiRow
-	if m.ctx.root == "" {
-		m.panels[tuiPanelFiles].list.setRows([]tuiRow{
-			{body: "not a tracked folder", bodyStyle: tuiStyleDim, header: true},
-		})
+	p := &m.panels[tuiPanelFiles]
+	switch {
+	case m.ctx.root == "":
+		p.list.setRows([]tuiRow{{body: "not a tracked folder", bodyStyle: tuiStyleDim, header: true}})
+		return
+	case p.err != nil:
+		p.list.setRows([]tuiRow{{body: "Scan failed. Press r.", bodyStyle: tuiStyleErr, header: true}})
 		return
 	}
 	section := func(title string, n int) tuiRow {
@@ -1205,18 +1168,32 @@ func (m *tuiModel) rebuildFilesPanel() {
 			if kind == "" {
 				kind = changeLabel(c.Kind)
 			}
+			mark, style := prefix+changeMark(c.Kind), tuiChangeStyle(c.Kind)
+			if _, conflict := slices.BinarySearch(m.remote.conflicts, c.Path); conflict {
+				mark, style, kind = "!", tuiStyleConflict, "sync conflict"
+			}
 			rows = append(rows, tuiRow{
-				mark:      prefix + changeMark(c.Kind),
-				markStyle: tuiChangeStyle(c.Kind),
+				mark:      mark,
+				markStyle: style,
 				body:      changePath(c),
 				tag:       tuiFileItem{kind: kind, path: c.Path, dir: c.IsDir()},
 			})
 		}
 	}
 
-	rows = append(rows, section("Local changes", m.local.total()))
-	if m.local.total() == 0 {
-		rows = append(rows, tuiRow{body: "clean", bodyStyle: tuiStyleDim, header: true})
+	if len(m.skipped) != 0 {
+		rows = append(rows, section("Unreadable", len(m.skipped)))
+		for _, path := range m.skipped {
+			rows = append(rows, tuiRow{
+				mark: "!", markStyle: tuiStyleErr, body: path.Path,
+				tag: tuiFileItem{kind: "unreadable", path: path.Path, desc: path.Err.Error()},
+			})
+		}
+	}
+	if m.local.total() == 0 && len(m.skipped) == 0 {
+		rows = append(rows, tuiRow{body: "No local changes", bodyStyle: tuiStyleDim, header: true})
+	} else if m.local.total() > 0 {
+		rows = append(rows, section("Local changes", m.local.total()))
 	}
 	addChanges("", "", m.local.changes)
 	for _, r := range m.local.renamed {
@@ -1228,7 +1205,7 @@ func (m *tuiModel) rebuildFilesPanel() {
 		})
 	}
 
-	if m.remoteOK && m.remote.fileLevel {
+	if m.remote.incoming.total() > 0 {
 		inc := m.remote.incoming
 		rows = append(rows, section("Incoming", inc.total()))
 		addChanges("↓", "incoming", inc.changes)
@@ -1287,7 +1264,7 @@ func (m *tuiModel) rebuildFilesPanel() {
 			})
 		}
 	}
-	m.panels[tuiPanelFiles].list.setRows(rows)
+	p.list.setRows(rows)
 }
 
 func (m *tuiModel) rebuildSnapshotsPanel() {
@@ -1298,19 +1275,27 @@ func (m *tuiModel) rebuildSnapshotsPanel() {
 		if s.Anchored {
 			mark, markStyle = "★", tuiStyleAccent
 		}
+		label := s.Created + "  " + s.displayName()
+		if m.leftWidth() < 36 {
+			label = fmt.Sprintf("v%d  %s", s.Version, s.displayName())
+		}
 		rows = append(rows, tuiRow{
 			mark:      mark,
 			markStyle: markStyle,
-			body:      s.Created + "  " + s.displayName(),
+			body:      label,
 			tag:       s,
 		})
 	}
 	if len(rows) == 0 {
-		empty := "no snapshots yet"
-		if m.ctx.root != "" {
-			empty = "no snapshots — n creates one"
+		empty := "No snapshots yet"
+		style := tuiStyleDim
+		switch {
+		case m.panels[tuiPanelSnapshots].err != nil:
+			empty, style = "Snapshot check failed", tuiStyleErr
+		case m.ctx.root != "":
+			empty = "Press n for a snapshot"
 		}
-		rows = append(rows, tuiRow{body: empty, bodyStyle: tuiStyleDim, header: true})
+		rows = append(rows, tuiRow{body: empty, bodyStyle: style, header: true})
 	}
 	m.panels[tuiPanelSnapshots].list.setRows(rows)
 }
@@ -1350,7 +1335,13 @@ func (m *tuiModel) refreshMain() {
 	if m.w == 0 {
 		return
 	}
-	m.vp.SetContent(m.mainContent())
+	content := m.mainContent()
+	// Reflow the completed log once, instead of rewrapping thousands of lines
+	// for every new line from a running command.
+	if m.mainTab != tuiTabLog || !m.execBusy {
+		content = ansi.Wrap(content, m.vp.Width, "")
+	}
+	m.vp.SetContent(content)
 	if m.mainTab == tuiTabLog {
 		if m.logFollow {
 			m.vp.GotoBottom()
@@ -1385,12 +1376,19 @@ func (m *tuiModel) mainContent() string {
 		return tuiLogView(m.log)
 	}
 	p := m.panel()
+	if m.focus == tuiPanelFiles && p.loading {
+		return tuiStyleDim.Render("Checking local files…")
+	}
 	if p.err != nil {
-		return tuiStyleErr.Render("error: ") + p.err.Error()
+		return tuiStyleErr.Render(p.err.Error()) + "\n\n" + tuiKeyHint("r", "retry")
 	}
 	switch m.focus {
 	case tuiPanelStatus:
-		return tuiAccountDetail(m.ctx, m.devices, m.devErr)
+		account := tuiAccountDetail(m.ctx, m.devices, m.devErr)
+		if m.ctx.root == "" {
+			return account
+		}
+		return m.folderDetail() + "\n\n" + account
 	case tuiPanelFiles:
 		if row := p.list.current(); row != nil {
 			if it, ok := row.tag.(tuiFileItem); ok {
@@ -1400,7 +1398,10 @@ func (m *tuiModel) mainContent() string {
 		if m.ctx.root == "" {
 			return tuiStyleDim.Render("Open the TUI inside a tracked folder (aqt init) to see and sync changes.")
 		}
-		return tuiStyleDim.Render("Working tree matches the last sync.")
+		if p.list.filter != "" {
+			return tuiStyleDim.Render("No matches. Press esc to clear the filter.")
+		}
+		return m.folderDetail() + "\n\n" + tuiKeyHint("p", "preview next sync")
 	case tuiPanelSnapshots:
 		if row := p.list.current(); row != nil {
 			if s, ok := row.tag.(snapshotRow); ok {
@@ -1531,7 +1532,11 @@ func (m *tuiModel) panelHeights() [tuiPanelCount]int {
 			if i == expand {
 				continue
 			}
-			for h[i] > 3 && deficit > 0 {
+			floor := 3
+			if i == tuiPanelStatus && m.ctx.root != "" {
+				floor = 5
+			}
+			for h[i] > floor && deficit > 0 {
 				h[i]--
 				deficit--
 			}
@@ -1638,21 +1643,15 @@ func (m *tuiModel) panelBox(id tuiPanelID, width, height int) string {
 	switch {
 	case p.loading:
 		title += " " + m.spin.View()
+	case p.err != nil:
+		title += " " + tuiStyleErr.Render("!")
 	case id == tuiPanelFiles && m.ctx.root != "":
-		n := m.local.total() + len(m.conflicts)
-		if m.remoteOK && m.remote.fileLevel {
-			n += m.remote.incoming.total()
-		}
+		n := m.local.total() + len(m.conflicts) + m.remote.incoming.total()
 		title += fmt.Sprintf(" %d", n)
 	case id == tuiPanelSnapshots:
 		title += fmt.Sprintf(" %d", len(m.snaps))
 	case id == tuiPanelResources:
 		title += fmt.Sprintf(" %d", len(m.resources))
-	}
-	// A load error keeps the last-good list visible; the full error is in the
-	// detail pane, so the panel only flags it with a badge.
-	if p.err != nil {
-		title += " " + tuiStyleErr.Render("⚠")
 	}
 	bodyH := height - 2
 	visible := len(p.list.visibleRows())
@@ -1662,9 +1661,11 @@ func (m *tuiModel) panelBox(id tuiPanelID, width, height int) string {
 	}
 	body := p.list.render(width-2, bodyH, m.focus == id && !m.mainFocus)
 	switch {
+	case id == tuiPanelFiles && p.loading:
+		body = tuiStyleDim.Render(" Checking files…")
 	case filtering && visible == 0:
 		body = tuiStyleDim.Render("no matches")
-	case visible > bodyH:
+	case visible > bodyH && id != tuiPanelStatus:
 		// Scroll position, so an overflowing list says where the cursor sits.
 		title += tuiStyleDim.Render(fmt.Sprintf(" ‹%d/%d›", p.list.cursor+1, visible))
 	}
@@ -1675,6 +1676,9 @@ func (m *tuiModel) mainBox() string {
 	title := m.detailTitle()
 	if m.mainTab == tuiTabLog {
 		title = "Log"
+		if m.preview {
+			title = "Sync preview"
+		}
 		if m.logFollow {
 			title += tuiStyleDim.Render(" · following")
 		} else {
@@ -1718,81 +1722,89 @@ func tuiBreadcrumb(segs []string, width int) string {
 			return strings.Join(segs, sep)
 		}
 		head := strings.Join(segs[:len(segs)-1], sep)
-		if room := width - lipgloss.Width(head) - len(sep); room >= 4 {
-			return head + sep + tuiEllipsis(segs[len(segs)-1], room)
+		if room := width - lipgloss.Width(head) - lipgloss.Width(sep); room >= 4 {
+			return head + sep + ansi.Truncate(segs[len(segs)-1], room, "…")
 		}
 		segs = segs[:len(segs)-1]
 	}
-	return tuiEllipsis(segs[0], width)
-}
-
-// tuiEllipsis truncates plain (unstyled) text to width cells, marking the cut
-// with a trailing ellipsis.
-func tuiEllipsis(s string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	if lipgloss.Width(s) <= width {
-		return s
-	}
-	if width == 1 {
-		return "…"
-	}
-	r := []rune(s)
-	for len(r) > 0 && lipgloss.Width(string(r))+1 > width {
-		r = r[:len(r)-1]
-	}
-	return string(r) + "…"
+	return ansi.Truncate(segs[0], width, "…")
 }
 
 func (m *tuiModel) bottomBar() string {
 	if m.filtering {
 		return tuiPadTrunc(m.filterIn.View(), m.w)
 	}
-	var hints []string
+	sep := tuiStyleDim.Render(" · ")
+	fixed := tuiKeyHint("?", "help") + sep + tuiKeyHint("q", "quit")
+	if m.execBusy {
+		fixed = tuiKeyHint("ctrl+x", "cancel") + sep + fixed
+	}
+	room := m.w - lipgloss.Width(fixed)
+	if m.statusLine != "" {
+		status := m.statusStyle.Render(ansi.Truncate(m.statusLine, room-2, "…"))
+		return tuiPadTrunc(status, room) + fixed
+	}
+
+	var hints string
+	add := func(key, label string) {
+		hint := tuiKeyHint(key, label)
+		if hints != "" {
+			hint = sep + hint
+		}
+		if lipgloss.Width(hints)+lipgloss.Width(hint) <= room-3 {
+			hints += hint
+		}
+	}
 	if m.mainFocus {
-		hints = []string{tuiKeyHint("j/k", "scroll"), tuiKeyHint("esc", "back"), tuiKeyHint("@", "log")}
+		add("esc", "back")
+		add("j/k", "scroll")
 	} else {
-		// Only advertise actions the focused panel can actually run right now: the
-		// files actions need a tracked folder, and the per-item actions need a
-		// selected row.
 		switch m.focus {
 		case tuiPanelStatus:
-			hints = []string{tuiKeyHint("u", "push file"), tuiKeyHint("d", "devices")}
+			add("r", "refresh")
+			add("d", "devices")
 		case tuiPanelFiles:
 			if m.ctx.root != "" {
-				hints = []string{tuiKeyHint("s", "sync"), tuiKeyHint("u/d", "push/pull"), tuiKeyHint("S", "sync…"), tuiKeyHint("C", "compare"), tuiKeyHint("w", "agent")}
+				add("s", "sync")
+				add("p", "preview")
 			}
 		case tuiPanelSnapshots:
 			if m.ctx.root != "" {
-				hints = append(hints, tuiKeyHint("n", "new"))
+				add("n", "new")
 			}
-			if m.panels[tuiPanelSnapshots].list.current() != nil {
-				hints = append(hints, tuiKeyHint("d", "diff"), tuiKeyHint("o", "restore"), tuiKeyHint("a", "anchor"), tuiKeyHint("x", "delete"))
+			if m.selectedSnapshot() != nil {
+				add("d", "diff")
+				add("o", "restore")
 			}
 		case tuiPanelResources:
-			if m.panels[tuiPanelResources].list.current() != nil {
-				hints = []string{tuiKeyHint("o", "pull"), tuiKeyHint("S", "grant"), tuiKeyHint("s", "share"), tuiKeyHint("x", "delete")}
+			if res := m.selectedResource(); res != nil {
+				if res.Kind == api.KindFolder {
+					add("c", "clone")
+				} else {
+					add("o", "pull")
+				}
+				add("s", "share")
 			}
 		}
-		hints = append(hints, tuiKeyHint("tab", "panel"), tuiKeyHint("/", "filter"))
+	}
+	if m.mainTab == tuiTabLog {
+		add("@", "details")
+	} else {
+		add("@", "log")
+	}
+	if !m.mainFocus {
 		if m.hasActions() {
-			hints = append(hints, tuiKeyHint("space", "actions"))
+			add("space", "actions")
 		}
-		hints = append(hints, tuiKeyHint("?", "help"), tuiKeyHint("q", "quit"))
-	}
-	if m.execBusy {
-		hints = append(hints, tuiKeyHint("ctrl+x", "cancel"))
-	}
-	bar := strings.Join(hints, tuiStyleDim.Render(" · "))
-	if m.statusLine != "" {
-		status := m.statusStyle.Render(m.statusLine)
-		gap := m.w - lipgloss.Width(bar) - lipgloss.Width(status) - 1
-		if gap > 0 {
-			return bar + strings.Repeat(" ", gap) + status + " "
+		add("tab", "panel")
+		add("/", "filter")
+		if m.focus == tuiPanelFiles && m.ctx.root != "" {
+			add("u/d", "push/pull")
+			add("C", "compare")
+			add("w", "agent")
 		}
 	}
-	return tuiPadTrunc(bar, m.w)
+	return tuiPadTrunc(hints, room) + fixed
 }
 
 func (m *tuiModel) unlockView() string {

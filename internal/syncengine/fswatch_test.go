@@ -48,6 +48,31 @@ func TestTreeWatcherSignalsOnChange(t *testing.T) {
 	expectSignal(t, w, "a new file in the root")
 }
 
+func TestTreeWatcherWithState(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	control := filepath.Join(root, ControlDir)
+	if err := os.Mkdir(control, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(control, "state.json")
+	w, err := WatchTreeWithState(root, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+
+	tmp := filepath.Join(control, "pending")
+	if err := os.WriteFile(tmp, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	expectQuiet(t, w, "unrelated control files")
+	if err := os.Rename(tmp, state); err != nil {
+		t.Fatal(err)
+	}
+	expectSignal(t, w, "a new folder state")
+}
+
 // Churn in an ignored subtree (here .git, always ignored) must produce no signal:
 // the subtree is never watched, so a busy repo cannot wake the daemon.
 func TestTreeWatcherIgnoresIgnoredSubtree(t *testing.T) {

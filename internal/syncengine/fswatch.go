@@ -20,31 +20,45 @@ import (
 // unwatchable new directory, an event-queue overflow, stale ignore rules) delays
 // a sync rather than losing it.
 type TreeWatcher struct {
-	root    string
-	fw      *fsnotify.Watcher
-	ig      *Ignore
-	watched map[string]bool // rel dirs already added, so a re-walk never double-loads .aqtignore scopes
-	events  chan struct{}
+	root      string
+	statePath string
+	fw        *fsnotify.Watcher
+	ig        *Ignore
+	watched   map[string]bool // rel dirs already added, so a re-walk never double-loads .aqtignore scopes
+	events    chan struct{}
 }
 
 // WatchTree establishes a recursive watch over every non-ignored directory under
 // root. Kernel watches are per-directory, so a tree that exceeds the OS watch
 // budget (inotify limits) fails here and the caller falls back to polling.
 func WatchTree(root string) (*TreeWatcher, error) {
+	return WatchTreeWithState(root, "")
+}
+
+// WatchTreeWithState also signals when another process replaces the folder's
+// state file. The sync daemon uses WatchTree so its own writes never wake it.
+func WatchTreeWithState(root, statePath string) (*TreeWatcher, error) {
 	fw, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
 	}
 	w := &TreeWatcher{
-		root:    root,
-		fw:      fw,
-		ig:      newIgnore(),
-		watched: map[string]bool{},
-		events:  make(chan struct{}, 1),
+		root:      root,
+		statePath: statePath,
+		fw:        fw,
+		ig:        newIgnore(),
+		watched:   map[string]bool{},
+		events:    make(chan struct{}, 1),
 	}
 	if err := w.addTree(root, true); err != nil {
 		_ = fw.Close()
 		return nil, err
+	}
+	if statePath != "" {
+		if err := fw.Add(filepath.Dir(statePath)); err != nil {
+			_ = fw.Close()
+			return nil, err
+		}
 	}
 	go w.pump()
 	return w, nil
@@ -119,6 +133,12 @@ func (w *TreeWatcher) pump() {
 }
 
 func (w *TreeWatcher) handle(ev fsnotify.Event) {
+	if w.statePath != "" && filepath.Dir(ev.Name) == filepath.Dir(w.statePath) {
+		if ev.Name == w.statePath {
+			w.signal()
+		}
+		return
+	}
 	rel, err := filepath.Rel(w.root, ev.Name)
 	if err != nil {
 		return
