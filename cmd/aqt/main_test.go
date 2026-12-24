@@ -46,14 +46,17 @@ func TestMain(m *testing.M) {
 	// The tests start in testRoot, because Go's test cache records the modification
 	// time of a directory a test changes back to. Every checkout renews that of the
 	// package directory, so its cached results would never be reused in CI.
-	if packageDir, err = os.Getwd(); err == nil {
+	// Fuzzing has to stay there: it reads and writes testdata/fuzz relative to it.
+	flag.Parse()
+	packageDir, err = os.Getwd()
+	_, noTestdata := os.Stat("testdata")
+	if err == nil && noTestdata != nil && flag.Lookup("test.fuzz").Value.String() == "" {
 		err = os.Chdir(testRoot)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "enter isolated test root: %v\n", err)
 		os.Exit(1)
 	}
-	flag.Parse()
 	// Shuffling from here instead of with -shuffle keeps the package's result
 	// cacheable. An explicit -shuffle, off or a seed to replay, still wins.
 	explicit := false
