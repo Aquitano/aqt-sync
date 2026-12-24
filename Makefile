@@ -1,4 +1,4 @@
-.PHONY: build build-server test test-web test-short test-race vet lint fmt fuzz restore-drill docker clean
+.PHONY: build build-server test test-all test-web test-short test-race vet lint fmt fuzz restore-drill docker clean
 
 # Build the CLI and server into ./bin. aqt is a multi-call binary: Git reaches its
 # remote helper through a link named git-remote-aqt, which is what `aqt git setup`
@@ -11,17 +11,21 @@ build:
 build-server:
 	go build -o bin/aqt-server ./cmd/aqt-server
 
+# Only the packages a change can affect: Go replays its cached result for the rest.
 test:
-	go test ./...
+	./scripts/test.sh
+
+test-all:
+	./scripts/test.sh -count=1
 
 test-web:
 	node --test tests/share-page.test.mjs
 
 test-short:
-	go test -short ./...
+	./scripts/test.sh -short
 
 test-race:
-	go test -race ./...
+	./scripts/test.sh -race
 
 vet:
 	go vet ./...

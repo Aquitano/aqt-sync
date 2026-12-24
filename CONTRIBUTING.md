@@ -11,10 +11,19 @@ The share page tests also require Node.js 24 or newer, with no npm dependencies.
 
 ```sh
 go build ./...            # everything compiles
-go test ./...             # the Go suite
+make test                 # the Go tests your change can affect
+make test-all             # the whole Go suite
 make test-web             # execute the share page with its shipped crypto libraries
 make build                # ./bin/aqt, ./bin/git-remote-aqt, ./bin/aqt-server
 ```
+
+`make test` leaves the selection to Go's test cache: a package runs again when its
+code, a dependency, or a file or environment variable its tests read has changed.
+Pull requests use the same script against the results of the last run on `main`, and
+`main` always runs everything. Without a usable cache, everything runs.
+
+On Windows, run the scripts from Git Bash: `./scripts/test.sh`, or
+`./scripts/test.sh -count=1` for the whole suite.
 
 `make` wraps the rest: `make test-short` skips the slow paths, `make test-race`
 runs under the race detector, `make vet` is `go vet ./...`, `make fmt` is
