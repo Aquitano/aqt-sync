@@ -8,7 +8,9 @@
 # t.Parallel. They run as several processes instead. The last cmd/aqt line skips
 # exactly what the lines above it run, so a new test always lands in one of them.
 #
-# Usage:  scripts/test.sh [go test flags]     add -count=1 to ignore the cache
+# Usage:  scripts/test.sh [go test flags]     add -count=1 to ignore the cache.
+#                                             -run and -skip belong to this script:
+#                                             call go test directly for one test
 #         SHUFFLE=on scripts/test.sh          also shuffle the small packages, which
 #                                             then always run: Go never caches -shuffle
 set -euo pipefail

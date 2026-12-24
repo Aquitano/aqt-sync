@@ -76,6 +76,10 @@ jobs:
         run: go clean -testcache
       - name: Build
         run: go build ./cmd/...
+      # Built once here, or each of the parallel test processes would compile the
+      # same dependencies when there is no cache.
+      - name: Build (race)
+        run: go build -race ./...
       # -race roughly triples the suite, so go test's 10m per-package default is
       # a tighter fit here than it looks. The temp dir is in memory because the
       # tests otherwise spend most of their time waiting for disk flushes.
