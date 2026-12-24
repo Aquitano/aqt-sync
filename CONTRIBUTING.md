@@ -21,6 +21,8 @@ make build                # ./bin/aqt, ./bin/git-remote-aqt, ./bin/aqt-server
 code, a dependency, or a file or environment variable its tests read has changed.
 Pull requests use the same script against the results of the last run on `main`, and
 `main` always runs everything. Without a usable cache, everything runs.
+Go does not notice a changed program outside the module, such as a newer `git`; the
+next run on `main` tests with it, because it drops all cached results first.
 
 On Windows, run the scripts from Git Bash: `./scripts/test.sh`, or
 `./scripts/test.sh -count=1` for the whole suite.

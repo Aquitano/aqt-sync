@@ -9,7 +9,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-${{ github.ref }}
+  # Runs on main get a group of their own: in a shared one, a newer run would
+  # replace the one that waits.
+  group: linux-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

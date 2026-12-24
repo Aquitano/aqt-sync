@@ -11,7 +11,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: windows-${{ github.ref }}
+  # Runs on main get a group of their own: in a shared one, a newer run would
+  # replace the one that waits.
+  group: windows-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -55,9 +57,9 @@ jobs:
         run: go vet ./...
       - name: Build
         run: go build ./cmd/...
-      # The runner's work drive flushes faster than C:, where TEMP points by default,
-      # and the tests flush constantly. A slow runner has needed more than go test's
-      # 10m per-package default; timeout-minutes above still catches a real hang.
+      # Temp files go on the runner's work drive. A slow runner has needed more than
+      # go test's 10m per-package default; timeout-minutes above still catches a real
+      # hang.
       - name: Test
         shell: bash
         run: ./scripts/test.sh -timeout 20m
