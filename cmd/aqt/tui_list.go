@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // tuiRow is one line in a side panel, split into a leading mark (a status letter,
@@ -48,7 +49,7 @@ func (r tuiRow) selected(width int) string {
 	if r.mark != "" {
 		seg = r.markStyle.Background(tuiColSelBg).Render(r.mark) + bg.Render(" ") + seg
 	}
-	seg = tuiTrunc(seg, width-1)
+	seg = ansi.Truncate(seg, width-1, "…")
 	if pad := width - 1 - lipgloss.Width(seg); pad > 0 {
 		seg += bg.Render(strings.Repeat(" ", pad))
 	}
@@ -208,9 +209,9 @@ func (l *tuiList) render(width, height int, focused bool) string {
 		case i == l.cursor && !r.header:
 			// Unfocused panels keep a quiet cursor so returning to the panel
 			// lands where you left it.
-			b.WriteString(tuiStyleDim.Render("›") + tuiTrunc(r.content(), width-1))
+			b.WriteString(tuiStyleDim.Render("›") + ansi.Truncate(r.content(), width-1, "…"))
 		default:
-			b.WriteString(" " + tuiTrunc(r.content(), width-1))
+			b.WriteString(" " + ansi.Truncate(r.content(), width-1, "…"))
 		}
 	}
 	return b.String()

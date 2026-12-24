@@ -115,7 +115,8 @@ func (app *application) runInit(dir string, gitChoice *bool) error {
 		return err
 	}
 
-	if err := commitInitState(abs, prof, resp, manifest); err != nil {
+	manifest.ReconciledRoot = &resp.root.Root
+	if err := commitInitState(abs, prof, resp.PutResourceResponse, manifest); err != nil {
 		// The resource was just created and nothing references it yet; deleting it
 		// keeps a failed init side-effect-free instead of leaving an orphan the
 		// user cannot see locally.
@@ -143,7 +144,7 @@ var commitInitState = func(abs string, prof *identity.Profile, resp api.PutResou
 	if err := folderstate.SaveState(abs, folderstate.State{
 		ID: resp.ID, Server: prof.Server,
 		Profile: profileName, Account: account, Fingerprint: fingerprint,
-		RemoteVersion: resp.Version,
+		RemoteVersion: resp.Version, BaseVersion: resp.Version,
 	}); err != nil {
 		return err
 	}

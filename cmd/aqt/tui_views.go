@@ -17,7 +17,7 @@ import (
 
 // tuiFileItem is a files-panel row payload.
 type tuiFileItem struct {
-	kind string // new | modified | mode | type | deleted | renamed | incoming | conflict | compared
+	kind string
 	path string
 	dir  bool   // the path is a tracked directory, which has no size to report
 	desc string // one-line explanation shown in the detail view
@@ -29,16 +29,20 @@ func tuiFileDetail(it tuiFileItem, root string) string {
 	b.WriteString(tuiField("state", it.kind))
 
 	switch it.kind {
+	case "unreadable":
+		b.WriteString(tuiField("reason", it.desc))
+	case "sync conflict":
+		b.WriteString(tuiField("source", "both sides"))
 	case "conflict":
 		b.WriteString(tuiField("direction", "kept alongside your version"))
 		b.WriteString(tuiField("yours", tuiConflictOriginal(it.path)))
 		b.WriteString(tuiField("copy", it.path))
 	case "incoming":
-		b.WriteString(tuiField("direction", "server → local (on next sync)"))
+		b.WriteString(tuiField("source", "server"))
 	case "compared":
-		b.WriteString(tuiField("direction", "differs from the server's current state"))
+		b.WriteString(tuiField("comparison", "working tree and server"))
 	default:
-		b.WriteString(tuiField("direction", "local → server (on next sync)"))
+		b.WriteString(tuiField("source", "this device"))
 		// A single real path can be stat'd on demand; a deletion has nothing to
 		// stat and a rename's body is an arrow, not a path.
 		if !it.dir && (it.kind == "new" || it.kind == "modified") {
@@ -48,25 +52,23 @@ func tuiFileDetail(it tuiFileItem, root string) string {
 			}
 		}
 	}
-	if it.desc != "" {
-		b.WriteString("\n" + it.desc + "\n")
-	}
 	switch it.kind {
+	case "unreadable":
+		b.WriteString("\n" + tuiStyleErr.Render("Sync could not read this path. Check its permissions and press r to try again."))
+	case "sync conflict":
+		b.WriteString("\n" + tuiStyleConflict.Render("The changes conflict. Preview the plan and use S to choose how to resolve them."))
 	case "conflict":
 		b.WriteString("\n" + tuiStyleDim.Render(
-			"A previous sync kept your local version and wrote the remote one here.\n"+
-				"Compare the two, keep what you want, delete this copy; the next sync\n"+
-				"pushes the result."))
+			"Sync kept your version and saved the server version here. Compare the files, keep what you need, then delete the extra copy."))
 	case "incoming":
-		b.WriteString("\n" + tuiStyleDim.Render("On the server, not yet pulled — press s to sync."))
+		b.WriteString("\n" + tuiStyleDim.Render("The server has changed since your last sync. Preview the changes before pulling."))
 	case "compared":
 		b.WriteString("\n" + tuiStyleDim.Render(
-			"The working tree and the server's current state disagree here.\n"+
-				"Which side a sync keeps depends on the last-synced base — see the\n"+
-				"local and incoming sections above, or run `aqt sync --dry-run`."))
+			"The files differ. Sync compares both versions with the last common version to decide what to keep."))
 	default:
-		b.WriteString("\n" + tuiStyleDim.Render("Local change since the last sync — press s to sync."))
+		b.WriteString("\n" + tuiStyleDim.Render("This change is local. Sync first to include it in a snapshot or checkpoint."))
 	}
+	b.WriteString("\n\n" + tuiKeyHint("p", "preview next sync") + "  " + tuiKeyHint("s", "sync"))
 	return b.String()
 }
 
@@ -83,7 +85,7 @@ func tuiSnapshotDetail(r snapshotRow, diff *comparison, diffErr error, diffing b
 	var b strings.Builder
 	title := r.Name
 	if r.Label != "" {
-		title += "  —  " + r.Label
+		title += "  ·  " + r.Label
 	}
 	b.WriteString(tuiStyleTitle.Render(title) + "\n\n")
 	b.WriteString(tuiField("created", r.Created))

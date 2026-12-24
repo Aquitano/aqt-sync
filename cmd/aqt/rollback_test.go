@@ -105,6 +105,7 @@ func TestSyncRefusesAReplayedRootUnderANewVersion(t *testing.T) {
 	}
 	writeTree(t, origin, "newer.txt", "written after the replayed state")
 	h.sync(origin)
+	h.sync(origin) // a sync with nothing to do must keep the recorded counter
 
 	if _, version, err := h.store.PutResource(st.Account, api.ClientCapability, api.PutResourceRequest{
 		ID: st.ID, Visibility: old.Visibility, Blob: old.Blob, EncryptedMeta: old.EncryptedMeta,

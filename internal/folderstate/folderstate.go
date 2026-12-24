@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/aquitano/aqt-sync/internal/compress"
 	"github.com/aquitano/aqt-sync/internal/crypto"
@@ -66,18 +67,40 @@ type State struct {
 	// folder's first sequenced root is seen.
 	RemoteSeq  int    `json:"remoteSeq,omitempty"`
 	RemoteRoot string `json:"remoteRoot,omitempty"`
+	// A one-way sync can advance the rollback pin without applying remote changes.
+	// BaseVersion is zero when we need a tree comparison to know what is pending.
+	BaseVersion  int   `json:"baseVersion,omitempty"`
+	LastFullSync int64 `json:"lastFullSync,omitempty"` // Unix seconds, independent of base.json rewrites
 }
 
-// RecordRemote pins the freshness guard to the version and sealed root this sync
-// observed or just committed — including lower ones after an accepted rollback, so
-// subsequent syncs stop tripping the guard. Best-effort (the sync itself succeeded);
-// the caller's sync lock makes the read-modify-write race-free.
-func RecordRemote(root string, version, seq int, rootID string) {
+// A one-way sync can confirm the whole base without advancing the two-way timestamp.
+type SyncResult struct {
+	Version     int
+	Root        syncengine.TreeRoot
+	BaseCurrent bool
+	Full        bool
+}
+
+// RecordSync updates the rollback pin even on a partial apply. The caller holds
+// the sync lock and has already persisted the base.
+func RecordSync(root string, result SyncResult) {
 	st, err := LoadState(root)
-	if err != nil || st.RemoteVersion == version && st.RemoteSeq == seq && st.RemoteRoot == rootID {
+	if err != nil {
 		return
 	}
-	st.RemoteVersion, st.RemoteSeq, st.RemoteRoot = version, seq, rootID
+	prev := st
+	st.RemoteVersion = result.Version
+	st.RemoteSeq, st.RemoteRoot = result.Root.Seq, result.Root.Root.ID
+	st.BaseVersion = 0
+	if result.BaseCurrent {
+		st.BaseVersion = result.Version
+	}
+	if result.Full {
+		st.LastFullSync = time.Now().Unix()
+	}
+	if st == prev {
+		return
+	}
 	if err := SaveState(root, st); err != nil {
 		fmt.Fprintf(os.Stderr, "warning: recording synced version failed: %v\n", err)
 	}
@@ -183,6 +206,7 @@ func decodeBase(b []byte, profile string, m *syncengine.Manifest) error {
 	if err != nil {
 		return err
 	}
+	m.LegacyBase = true
 	return json.Unmarshal(plain, m)
 }
 
@@ -217,6 +241,24 @@ func decodeBinaryBase(b []byte, profile string, m *syncengine.Manifest) error {
 // can refuse the sync — reconciling against an empty base silently resurrects
 // deletions — unless the user opts into --reconcile.
 func LoadBaseForSync(root, profile string) (syncengine.Manifest, bool, error) {
+	m, present, err := ReadBase(root, profile)
+	if present && err != nil {
+		fmt.Fprintf(os.Stderr, "warning: .aqt/base.json is unreadable (%v)\n", err)
+		return syncengine.Manifest{}, false, nil
+	}
+	return m, present, err
+}
+
+// LoadBase returns the last-synced manifest, or an empty one if none exists yet.
+// Used by the offline `status`, which tolerates a missing base (it shows every
+// file as new). `sync` uses LoadBaseForSync, which refuses an absent base.
+func LoadBase(root, profile string) (syncengine.Manifest, error) {
+	m, _, err := ReadBase(root, profile)
+	return m, err
+}
+
+// ReadBase reports whether the file was read, even if decoding it failed.
+func ReadBase(root, profile string) (syncengine.Manifest, bool, error) {
 	var m syncengine.Manifest
 	b, err := os.ReadFile(BasePath(root))
 	if errors.Is(err, os.ErrNotExist) {
@@ -225,24 +267,6 @@ func LoadBaseForSync(root, profile string) (syncengine.Manifest, bool, error) {
 	if err != nil {
 		return m, false, err
 	}
-	if err := decodeBase(b, profile, &m); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: .aqt/base.json is unreadable (%v)\n", err)
-		return syncengine.Manifest{}, false, nil
-	}
-	return m, true, nil
-}
-
-// LoadBase returns the last-synced manifest, or an empty one if none exists yet.
-// Used by the offline `status`, which tolerates a missing base (it shows every
-// file as new). `sync` uses LoadBaseForSync, which refuses an absent base.
-func LoadBase(root, profile string) (syncengine.Manifest, error) {
-	var m syncengine.Manifest
-	b, err := os.ReadFile(BasePath(root))
-	if errors.Is(err, os.ErrNotExist) {
-		return m, nil
-	}
-	if err != nil {
-		return m, err
-	}
-	return m, decodeBase(b, profile, &m)
+	err = decodeBase(b, profile, &m)
+	return m, true, err
 }

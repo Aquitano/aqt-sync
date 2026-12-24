@@ -47,7 +47,7 @@ func TestSyncDryRunLocalRename(t *testing.T) {
 	renameOnDisk(t, src, "a.txt", "b.txt")
 
 	out := captureStdout(t, func() { h.syncOpts(src, syncOptions{dryRun: true}) })
-	if !strings.Contains(out, "renamed") || !strings.Contains(out, "a.txt -> b.txt") {
+	if !strings.Contains(out, "renamed") || !strings.Contains(out, "a.txt -> b.txt (push)") {
 		t.Fatalf("dry-run plan missing the rename:\n%s", out)
 	}
 	if strings.Contains(out, "upload") || strings.Contains(out, "delete") {
