@@ -179,7 +179,7 @@ func (s *Server) handleGetPack(c *gin.Context) {
 		abort(c, http.StatusInternalServerError, "locate pack failed")
 		return
 	}
-	f, err := os.Open(path)
+	f, err := openShared(path)
 	if err != nil {
 		abort(c, http.StatusInternalServerError, "open pack failed")
 		return
@@ -279,7 +279,7 @@ func (s *Server) writeObjectFrames(c *gin.Context, owner string, locs []api.Obje
 		f, ok := open[loc.PackID]
 		if !ok {
 			var err error
-			f, err = os.Open(s.store.packPath(owner, loc.PackID))
+			f, err = openShared(s.store.packPath(owner, loc.PackID))
 			if err != nil {
 				return
 			}

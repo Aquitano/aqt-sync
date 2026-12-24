@@ -24,6 +24,7 @@ import (
 	"github.com/aquitano/aqt-sync/internal/cliutil"
 	"github.com/aquitano/aqt-sync/internal/crypto"
 	"github.com/aquitano/aqt-sync/internal/folderstate"
+	"github.com/aquitano/aqt-sync/internal/fsatomic"
 	"github.com/aquitano/aqt-sync/internal/identity"
 	"github.com/aquitano/aqt-sync/internal/syncengine"
 )
@@ -490,6 +491,11 @@ func (app *application) restoreInPlace(cl *client.Client, prof *identity.Profile
 		return err
 	}
 	defer release()
+	// A killed pull's journal describes the tree about to be swapped out. Settled after
+	// the swap, it would apply that tree's modes to the restored one.
+	if err := restoreUnlockedDirs(root); err != nil {
+		return err
+	}
 	// The marker turns a kill mid-swap from silent data loss into a refusal: a
 	// half-emptied root scans as mass deletion, and the next sync (or watch tick)
 	// would push those deletions fleet-wide. It covers only the swap — once the
@@ -720,10 +726,12 @@ func mkdirLike(root, like, rel string, dirs *writableDirs) error {
 
 // writableDirs keeps parents writable until all writes into them finish, then
 // restores their original modes from children to parents, including when a write
-// fails.
+// fails. With journal set to a tracked root, it records the original modes in that
+// root's .aqt/unlocked-dirs before each change and removes the record once all are back.
 type writableDirs struct {
-	modes map[string]fs.FileMode
-	order []string
+	modes   map[string]fs.FileMode
+	order   []string
+	journal string
 }
 
 func (d *writableDirs) remember(path string, mode fs.FileMode) {
@@ -738,7 +746,41 @@ func (d *writableDirs) writable(path string, mode fs.FileMode) error {
 		return nil
 	}
 	d.remember(path, mode)
+	if err := d.saveJournal(); err != nil {
+		return err
+	}
 	return os.Chmod(path, mode|0o700)
+}
+
+func (d *writableDirs) saveJournal() error {
+	if d.journal == "" {
+		return nil
+	}
+	rel := make(map[string]fs.FileMode, len(d.modes))
+	for path, mode := range d.modes {
+		r, err := filepath.Rel(d.journal, path)
+		if err != nil {
+			return err
+		}
+		rel[filepath.ToSlash(r)] = mode
+	}
+	return writeMarker(d.journal, unlockedDirsFile, rel)
+}
+
+// underRealDirs reports whether every directory between root and path is a real
+// directory, so a chmod of path cannot follow a symlink out of root. unlockParents
+// never unlocks below a symlink, so a recorded path under one has been replaced since.
+func underRealDirs(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel != "." && !filepath.IsLocal(rel) {
+		return false
+	}
+	for dir := filepath.Dir(rel); dir != "."; dir = filepath.Dir(dir) {
+		if fi, err := os.Lstat(filepath.Join(root, dir)); err != nil || !fi.IsDir() {
+			return false
+		}
+	}
+	return true
 }
 
 // keep drops path from the restore, for a directory whose mode has since been set
@@ -749,20 +791,34 @@ func (d *writableDirs) keep(path string) {
 
 func (d *writableDirs) restore() error {
 	var errs []error
+	var restored []string
 	for i := len(d.order) - 1; i >= 0; i-- {
 		path := d.order[i]
 		mode, ok := d.modes[path]
-		if !ok {
+		if !ok || d.journal != "" && !underRealDirs(d.journal, path) {
 			continue
 		}
 		if fi, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) || err == nil && !fi.IsDir() {
 			continue
 		}
-		if err := os.Chmod(path, mode); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		switch err := os.Chmod(path, mode); {
+		case err == nil:
+			restored = append(restored, path)
+		case !errors.Is(err, fs.ErrNotExist):
 			errs = append(errs, fmt.Errorf("restore directory permissions for %s: %w", path, err))
 		}
 	}
-	return errors.Join(errs...)
+	if len(errs) > 0 || d.journal == "" {
+		return errors.Join(errs...)
+	}
+	// A chmod is not durable by itself, and the journal is the only record of the old
+	// mode, so the restored modes have to reach the disk before it goes.
+	for _, path := range restored {
+		if err := fsatomic.SyncDir(path); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+	}
+	return clearMarker(d.journal, unlockedDirsFile)
 }
 
 // removeRestoreBackup can delete read-only old directories after a successful

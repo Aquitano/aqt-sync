@@ -3,8 +3,10 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -361,6 +363,11 @@ func (s *Store) OpenResourceUncounted(id, requireOwner string) (res api.GetResou
 	return res, nil, false, fmt.Errorf("resource %s: row names a blob that does not exist", id)
 }
 
+// ownerSuspended is true in a query over resources when an operator has suspended the
+// row's owner. A suspended owner's public links answer as if they did not exist, on
+// every route a link holder can reach.
+const ownerSuspended = `EXISTS (SELECT 1 FROM accounts WHERE accounts.owner_handle = resources.owner_handle AND accounts.disabled_at > 0)`
+
 func (s *Store) getResourceUncounted(id, requireOwner string) (api.GetResourceResponse, bool, error) {
 	var (
 		out         api.GetResourceResponse
@@ -378,23 +385,17 @@ func (s *Store) getResourceUncounted(id, requireOwner string) (api.GetResourceRe
 		createdAt   int64
 		updatedAt   int64
 		compactAt   int
+		suspended   bool
 	)
 	err := s.rdb.QueryRow(
-		`SELECT owner_handle, visibility, encrypted_meta, wrapped_key, blob_nonce, version, min_client, expires_at, max_reads, reads, reclaimed, created_at, updated_at, compact_at
+		`SELECT owner_handle, visibility, encrypted_meta, wrapped_key, blob_nonce, version, min_client, expires_at, max_reads, reads, reclaimed, created_at, updated_at, compact_at, `+ownerSuspended+`
 		 FROM resources WHERE id = ?`, id,
-	).Scan(&owner, &visibility, &metaJSON, &wrappedJSON, &nonce, &version, &minClient, &expiresAt, &maxReads, &reads, &reclaimed, &createdAt, &updatedAt, &compactAt)
+	).Scan(&owner, &visibility, &metaJSON, &wrappedJSON, &nonce, &version, &minClient, &expiresAt, &maxReads, &reads, &reclaimed, &createdAt, &updatedAt, &compactAt, &suspended)
 	if errors.Is(err, sql.ErrNoRows) {
 		return out, false, ErrNotFound
 	}
 	if err != nil {
 		return out, false, err
-	}
-
-	// A reclaimed tombstone is gone for everyone (its ciphertext is deleted), including
-	// the owner; the owner reaches it only to `aqt rm` the row. Short-circuit before any
-	// blob load, whose file no longer exists.
-	if reclaimed {
-		return out, false, ErrGone
 	}
 
 	vis := api.Visibility(visibility)
@@ -415,8 +416,14 @@ func (s *Store) getResourceUncounted(id, requireOwner string) (api.GetResourceRe
 		}
 	}
 	isGrantee := grant.wrapped != nil
-	if vis == api.Private && !isOwner && !isGrantee {
+	if (vis == api.Private || suspended) && !isOwner && !isGrantee {
 		return out, false, ErrNotFound
+	}
+	// A reclaimed tombstone is gone for everyone (its ciphertext is deleted), including
+	// the owner; the owner reaches it only to `aqt rm` the row. Short-circuit before any
+	// blob load, whose file no longer exists.
+	if reclaimed {
+		return out, false, ErrGone
 	}
 	// A non-owner read of a public link is subject to the lifecycle policy. Expiry is a
 	// pure time check (no state to mutate); the max-reads count is left to the caller,
@@ -542,7 +549,7 @@ func (s *Store) PublicResourcePreflight(id string) (api.PublicResourcePreflight,
 		reclaimed  bool
 	)
 	err := s.rdb.QueryRow(
-		`SELECT visibility, encrypted_meta, min_client, expires_at, max_reads, reads, reclaimed FROM resources WHERE id = ?`, id,
+		`SELECT visibility, encrypted_meta, min_client, expires_at, max_reads, reads, reclaimed FROM resources WHERE id = ? AND NOT `+ownerSuspended, id,
 	).Scan(&visibility, &metaJSON, &minClient, &expiresAt, &maxReads, &reads, &reclaimed)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && api.Visibility(visibility) != api.Public {
 		return api.PublicResourcePreflight{}, ErrNotFound
@@ -582,7 +589,7 @@ func (s *Store) ResourceVisibility(id string) (vis api.Visibility, gone bool, er
 		reclaimed bool
 	)
 	err = s.rdb.QueryRow(
-		`SELECT visibility, expires_at, max_reads, reads, reclaimed FROM resources WHERE id = ?`, id,
+		`SELECT visibility, expires_at, max_reads, reads, reclaimed FROM resources WHERE id = ? AND NOT `+ownerSuspended, id,
 	).Scan(&visStr, &expiresAt, &maxReads, &reads, &reclaimed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, ErrNotFound
@@ -1094,14 +1101,6 @@ func (s *Server) handleGetResource(c *gin.Context) {
 		abortUpgradeRequired(c, need, capability)
 		return
 	}
-	// encoding/json base64s the ciphertext inside one marshalled value, so this form
-	// cannot stream; it stays buffered, bounded by maxResourceBody and the limiter.
-	if format != resourceEnvelope {
-		if res.Blob.Ciphertext, err = readBlobFile(blob); err != nil {
-			abort(c, http.StatusInternalServerError, "fetch failed")
-			return
-		}
-	}
 	// Everything that could refuse this read has passed, so the permit is spent now.
 	// This is also what enforces exhaustion: an already-spent link answers 410 here.
 	if countRead {
@@ -1118,8 +1117,52 @@ func (s *Server) handleGetResource(c *gin.Context) {
 		streamResourceDownload(c, res, blob)
 		return
 	}
+	streamResourceJSON(c, res, blob)
+}
+
+// resourceJSONHead is a GetResourceResponse whose blob carries only its nonce.
+// encoding/json prefers this Blob to the embedded one because it is shallower, and
+// writes it last because it follows the embedding. The encoding therefore ends with
+// the braces that close the blob and the response.
+type resourceJSONHead struct {
+	api.GetResourceResponse
+	Blob struct {
+		Nonce []byte `json:"nonce"`
+	} `json:"blob"`
+}
+
+// streamResourceJSON writes the object c.JSON would, with the blob moved to the end
+// and its ciphertext base64-encoded straight from blob, so a slow reader pins a file
+// descriptor rather than the whole blob and its base64 copy.
+func streamResourceJSON(c *gin.Context, res api.GetResourceResponse, blob *os.File) {
+	info, err := blob.Stat()
+	if err != nil {
+		abort(c, http.StatusInternalServerError, "fetch failed")
+		return
+	}
+	head := resourceJSONHead{GetResourceResponse: res}
+	head.Blob.Nonce = res.Blob.Nonce
+	encoded, err := json.Marshal(head)
+	if err != nil {
+		abort(c, http.StatusInternalServerError, "encode failed")
+		return
+	}
+	prefix := append(bytes.TrimSuffix(encoded, []byte("}}")), `,"ciphertext":"`...)
+	const suffix = `"}}`
 	c.Header("Content-Type", api.ResourceJSONMediaType)
-	c.JSON(http.StatusOK, res)
+	c.Header("Content-Length", strconv.Itoa(len(prefix)+base64.StdEncoding.EncodedLen(int(info.Size()))+len(suffix)))
+	c.Status(http.StatusOK)
+	// The encoder writes 1 KiB at a time, and net/http sends every 4 KiB to the socket.
+	// Without this buffer a 5 MiB read took about 1,700 write syscalls and three times
+	// as long.
+	out := bufio.NewWriterSize(c.Writer, 32<<10)
+	_, _ = out.Write(prefix)
+	ciphertext := base64.NewEncoder(base64.StdEncoding, out)
+	if _, err := io.Copy(ciphertext, blob); err != nil || ciphertext.Close() != nil {
+		return
+	}
+	_, _ = out.WriteString(suffix)
+	_ = out.Flush()
 }
 
 // streamResourceDownload writes the envelope header, then copies the ciphertext

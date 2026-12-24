@@ -18,6 +18,9 @@ import (
 // materializeManifest checks the complete tree before writing any entries, then
 // downloads bounded batches and records mtimes for callers that keep a sync base.
 func (app *application) materializeManifest(cl *client.Client, slices sliceFetch, dir string, m *syncengine.Manifest) error {
+	if err := refuseWindowsNames(m.Entries, m.Dirs); err != nil {
+		return err
+	}
 	if syncengine.CaseInsensitiveDir(dir) {
 		if err := refuseCaseCollisions(m.Entries, m.Dirs); err != nil {
 			return err

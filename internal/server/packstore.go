@@ -499,7 +499,7 @@ func (s *Store) PublicObjectSlices(resourceID string, ids []string) (string, []a
 		reclaimed   bool
 	)
 	err := s.rdb.QueryRow(
-		`SELECT owner_handle, visibility, expires_at, exhausted_at, reclaimed FROM resources WHERE id = ?`, resourceID,
+		`SELECT owner_handle, visibility, expires_at, exhausted_at, reclaimed FROM resources WHERE id = ? AND NOT `+ownerSuspended, resourceID,
 	).Scan(&owner, &vis, &expiresAt, &exhaustedAt, &reclaimed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil, ErrNotFound
