@@ -38,9 +38,11 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("AQT_NODE_CACHE_DIR", filepath.Join(testRoot, "nodecache"))
 	flag.Parse()
 	// Shuffling from here instead of with -shuffle keeps the package's result
-	// cacheable. An explicit -shuffle=N, to replay a failing order, still wins.
-	if shuffle := flag.Lookup("test.shuffle").Value; shuffle.String() == "off" {
-		_ = shuffle.Set("on")
+	// cacheable. An explicit -shuffle, off or a seed to replay, still wins.
+	explicit := false
+	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "test.shuffle" })
+	if !explicit {
+		_ = flag.Set("test.shuffle", "on")
 	}
 	code := m.Run()
 	_ = os.RemoveAll(testRoot)
