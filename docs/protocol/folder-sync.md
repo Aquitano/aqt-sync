@@ -337,8 +337,10 @@ or clone onto a case-insensitive filesystem refuses such a tree by name before
 writing anything. A rename that changes only case or normalization is applied there
 as a rename, not as a download plus a delete of the same file. A directory junction is
 not followed: a scan skips it with a warning and keeps its last-synced contents,
-and a pull refuses to write through it. A Windows device also refuses a tree with a
-backslash in a name, which it would write under a different path.
+and a pull refuses to write through it. A Windows device also refuses a tree holding
+a name it cannot store as given: one with a backslash, one ending in a dot or space
+(`notes.` lands as `notes`), or a device name (`CON`, `nul.txt`). The file would land
+under another path or not at all, and the next sync would push that everywhere.
 
 **One prologue.** Every sync enters through `syncSession`: it loads `state.json`
 and the last-synced base, refuses a missing base unless `--reconcile`, and acquires
@@ -414,6 +416,10 @@ A pragmatic gitignore subset: comments, anchored paths, `*`/`?`/`**` globs, and
 trailing-slash directory rules. `.aqt/` and `.git/` are always ignored — a tracked
 tree syncs working files, never a live git directory — though a later `!`-rule can
 re-include.
+
+A rule stops syncing a path but never deletes it. A device that ignores a path it
+synced before keeps its own copy and neither sends nor applies changes to it, while the
+server keeps the last synced version for the other devices and for a fresh clone.
 
 `aqt init` seeds common build-artifact and cache excludes (`node_modules/`, `.next/`,
 `target/`, `__pycache__/`, `dist/`, …) so regenerable outputs stay out of the sync by

@@ -1,17 +1,28 @@
 <picture>
+  <source media="(prefers-color-scheme: dark) and (max-width: 600px)" srcset="docs/assets/banner-compact-dark.svg">
+  <source media="(max-width: 600px)" srcset="docs/assets/banner-compact-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
-  <img alt="aqt — zero-knowledge encrypted file and folder sync" src="docs/assets/banner-light.svg">
+  <img src="docs/assets/banner-light.svg" alt="aqt-sync. every file. only yours. self-hosted file sync with end-to-end encryption." width="100%">
 </picture>
 
-[![linux](https://github.com/Aquitano/aqt-sync/actions/workflows/linux.yml/badge.svg)](https://github.com/Aquitano/aqt-sync/actions/workflows/linux.yml)
-[![windows](https://github.com/Aquitano/aqt-sync/actions/workflows/windows.yml/badge.svg?event=pull_request)](https://github.com/Aquitano/aqt-sync/actions/workflows/windows.yml)
-[![release](https://img.shields.io/github/v/release/Aquitano/aqt-sync?color=1d1c19&labelColor=544e42)](https://github.com/Aquitano/aqt-sync/releases)
-[![license](https://img.shields.io/badge/license-AGPL--3.0--or--later-1d1c19?labelColor=544e42)](LICENSE)
+<p align="center">
+  <a href="https://github.com/Aquitano/aqt-sync/actions/workflows/linux.yml"><img src="https://github.com/Aquitano/aqt-sync/actions/workflows/linux.yml/badge.svg" alt="linux"></a>
+  <a href="https://github.com/Aquitano/aqt-sync/actions/workflows/windows.yml"><img src="https://github.com/Aquitano/aqt-sync/actions/workflows/windows.yml/badge.svg?event=pull_request" alt="windows"></a>
+  <a href="https://github.com/Aquitano/aqt-sync/releases"><img src="https://img.shields.io/github/v/release/Aquitano/aqt-sync?color=1d1c19&amp;labelColor=544e42" alt="release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-1d1c19?labelColor=544e42" alt="license"></a>
+</p>
 
-aqt syncs files and folders between your machines through a server you run yourself.
-File contents and filenames are encrypted on your machine before upload. The server
-stores ciphertext, public keys, encrypted key records, and operational metadata such as
-sizes and timestamps. It does not receive your passphrase or plaintext decryption keys.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#self-hosting">Self-hosting</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
+
+The `aqt` CLI encrypts file contents and filenames on your machine before upload.
+Your server stores ciphertext, public keys, encrypted key records, and operational
+metadata such as sizes and timestamps. It never receives your passphrase or
+plaintext decryption keys.
 
 - **Push a file** and get a private ref or a public link (`aqt push`).
 - **Sync a folder** two-way, git-style, with snapshots and conflict handling (`aqt sync`).

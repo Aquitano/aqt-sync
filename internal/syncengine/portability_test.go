@@ -38,10 +38,10 @@ func TestCaseCollisions(t *testing.T) {
 	}
 }
 
-func TestBackslashPaths(t *testing.T) {
-	got := BackslashPaths([]Entry{{Path: `z\b`}, {Path: "plain"}}, []DirEntry{{Path: `a\dir`}})
-	if strings.Join(got, ",") != `a\dir,z\b` {
-		t.Errorf("BackslashPaths = %q", got)
+func TestWindowsUnsafePaths(t *testing.T) {
+	got := WindowsUnsafePaths([]Entry{{Path: `z\b`}, {Path: "plain"}, {Path: "nul.txt"}}, []DirEntry{{Path: `a\dir`}, {Path: "d."}})
+	if strings.Join(got, ",") != `a\dir,d.,nul.txt,z\b` {
+		t.Errorf("WindowsUnsafePaths = %q", got)
 	}
 }
 

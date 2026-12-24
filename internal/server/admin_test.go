@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -231,6 +232,99 @@ func TestAdminSuspensionRefusesTheNextRequest(t *testing.T) {
 	}
 	if code := h.do(http.MethodGet, "/v1/resources", token, nil, nil); code != http.StatusOK {
 		t.Fatalf("post-restore list: status %d, want 200", code)
+	}
+}
+
+// Suspension is the abuse response, so a suspended account's public links must stop
+// serving on every route a link holder can reach, answering exactly as a link that
+// never existed. Enabling the account brings them back as they were.
+func TestSuspensionHidesPublicLinksUntilEnabled(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	token, _ := h.signup("held-links@example.com", "a passphrase here")
+	owner, err := h.store.OwnerByToken(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, _ := h.signup("link-holder@example.com", "a passphrase here")
+	packID, data, ids := packOf("streamed bytes")
+	if _, err := h.store.PutPack(owner, packID, data, 0); err != nil {
+		t.Fatal(err)
+	}
+	id := h.store.putPublic(t, owner, "sealed root", 0, 0)
+	if _, err := h.store.db.Exec(
+		`INSERT INTO resource_chunks(resource_id, owner_handle, chunk_id) VALUES(?,?,?)`, id, owner, ids[0],
+	); err != nil {
+		t.Fatal(err)
+	}
+	routes := []struct {
+		name string
+		read func(id string) *httptest.ResponseRecorder
+	}{
+		{"anonymous GET /v1/resources/:id", func(id string) *httptest.ResponseRecorder { return h.get("/v1/resources/" + id) }},
+		{"another account's GET /v1/resources/:id", func(id string) *httptest.ResponseRecorder {
+			return h.raw(http.MethodGet, "/v1/resources/"+id, reader, nil, nil)
+		}},
+		{"preflight", func(id string) *httptest.ResponseRecorder { return h.get("/v1/public/resources/" + id + "/preflight") }},
+		{"objects", func(id string) *httptest.ResponseRecorder { return postPublicObjects(t, h.router, id, ids) }},
+		{"share page", func(id string) *httptest.ResponseRecorder { return h.get("/x/" + id) }},
+	}
+	before := make([]string, len(routes))
+	for i, r := range routes {
+		rec := r.read(id)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s before suspension: status %d, want 200", r.name, rec.Code)
+		}
+		before[i] = rec.Body.String()
+	}
+
+	if err := h.store.SetAccountDisabled(owner, true); err != nil {
+		t.Fatal(err)
+	}
+	missing := newID(8)
+	for _, r := range routes {
+		got, want := r.read(id), r.read(missing)
+		if got.Code != http.StatusNotFound || got.Body.String() != want.Body.String() {
+			t.Errorf("%s while suspended: status %d, want 404 with the missing link's body", r.name, got.Code)
+		}
+	}
+
+	if err := h.store.SetAccountDisabled(owner, false); err != nil {
+		t.Fatal(err)
+	}
+	for i, r := range routes {
+		if rec := r.read(id); rec.Code != http.StatusOK || rec.Body.String() != before[i] {
+			t.Errorf("%s after enable: status %d, want 200 with the pre-suspension body", r.name, rec.Code)
+		}
+	}
+}
+
+// A read refused because the owner is suspended must not spend a permit, or
+// suspending an account would burn its `--burn` links for good.
+func TestSuspendedReadLeavesABurnLinkUnspent(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t)
+	token, mk := h.signup("held-burn@example.com", "a passphrase here")
+	owner, err := h.store.OwnerByToken(token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := h.putPublicViaAPI(token, mk, 0, 1)
+
+	if err := h.store.SetAccountDisabled(owner, true); err != nil {
+		t.Fatal(err)
+	}
+	if rec := h.get("/v1/resources/" + put.ID); rec.Code != http.StatusNotFound {
+		t.Fatalf("read while suspended: status %d, want 404", rec.Code)
+	}
+	if err := h.store.SetAccountDisabled(owner, false); err != nil {
+		t.Fatal(err)
+	}
+	if rec := h.get("/v1/resources/" + put.ID); rec.Code != http.StatusOK {
+		t.Fatalf("first read after enable: status %d, want 200", rec.Code)
+	}
+	if rec := h.get("/v1/resources/" + put.ID); rec.Code != http.StatusGone {
+		t.Fatalf("second read after enable: status %d, want 410", rec.Code)
 	}
 }
 

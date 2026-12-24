@@ -291,13 +291,17 @@ func HashOnDisk(dir, relPath string) (hash string, exists, isDir bool, err error
 
 // MarkUntrackedDirClashes turns a download that would replace a local directory with a
 // file into a Conflict when the directory holds anything the local manifest does not
-// track, such as ignored content (.git, node_modules). The apply removes only tracked
-// children, so the file could never land, and that content must not be deleted to make
-// room. Local keeps the directory, like any other type clash (see MarkTypeClashes), and
-// a resolving mode keeps the remote file as a conflict copy. Run it after
-// MarkTypeClashes and before KeepParents.
+// track, such as ignored content (.git, node_modules, or a synced path in
+// local.Ignored). The apply removes only tracked children, so the file could never
+// land, and that content must not be deleted to make room. Local keeps the directory,
+// like any other type clash (see MarkTypeClashes), and a resolving mode keeps the
+// remote file as a conflict copy. Run it after MarkTypeClashes and before KeepParents.
 func MarkUntrackedDirClashes(root string, actions, dirActions []Action, local Manifest) error {
 	files, dirs := local.ByPath(), local.DirsByPath()
+	for p := range local.Ignored {
+		delete(files, p)
+		delete(dirs, p)
+	}
 	clashed := map[string]bool{}
 	for i, a := range actions {
 		if a.Kind != Download {

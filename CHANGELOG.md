@@ -98,6 +98,18 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- Signup and the login challenge stored an email of any length up to the 64 KiB
+  request body, uncharged and before any credential was checked. Both now refuse one
+  over 254 bytes, the longest address mail can be delivered to.
+
+- Unauthenticated rate limits keyed on the full IPv6 address, so a host with a
+  routed /64 had a fresh bucket for every address it chose, login attempts included.
+  IPv6 clients are now keyed by their /64.
+
+- **`aqt passphrase recovery-key` could exit 0 without showing the new key.** The
+  server replaces the old key before the new one is printed, so a failed write
+  (`> /mnt/usb/key.txt` on a full disk) left no working recovery key and no error.
+  The command now fails and says the old key no longer works.
 - **Behind a reverse proxy, one client could lock everyone out of login.** Rate
   limits keyed on the TCP peer, which is the proxy, so all clients shared one
   bucket. A peer listed in `AQT_TRUSTED_PROXIES` now has its clients keyed by the
@@ -106,12 +118,13 @@ All notable changes to this project are documented in this file.
   `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
   ([deploy.md](docs/deploy.md#3-reverse-proxy)).
 
-- **Public resource downloads are rate-limited and no longer buffered.**
+- **Public resource downloads are rate-limited and stream their ciphertext.**
   `GET /v1/resources/:id` had no limiter and held each blob in memory twice, so slow
   readers could pin about 128 MiB per request. Anonymous reads now share the public
-  read budget and token reads the device's authed budget, and the envelope form the
-  CLI reads streams from disk. The JSON form the browser share page reads is still
-  buffered.
+  read budget and token reads the device's authed budget. Both the envelope form the
+  CLI reads and the JSON form the browser share page reads stream the blob's
+  ciphertext from disk, so a client that stops reading holds an open file instead of
+  the blob.
 
 - The server stored a grantee handle of any length up to the 32 MiB grant body but
   charged quota a fixed 128 bytes per grant, so one account could store gigabytes
@@ -144,6 +157,15 @@ All notable changes to this project are documented in this file.
   suspended account kept syncing until the entry expired. The server now reads the
   flag with the token on every request, so `enable` and `delete` are immediate too.
 
+- **Ignoring a path that was already synced deleted it from the server and from the
+  devices that still synced it.** A scan leaves ignored paths out, so the next sync
+  read the path as deleted locally and pushed the delete. Now the server and those
+  devices keep its last synced version, and the device that ignores it keeps its own
+  copy and no longer sends or applies changes to it. Upgrading would have done this
+  without any edit, because this release makes the rules in a CRLF `.aqtignore` match.
+  The files those rules name now stop syncing after the upgrade and stay on the server
+  and on other devices.
+
 - An `.aqtignore` saved with CRLF line endings ignored nothing, because every rule
   kept its trailing `\r`. Rules now match as they do with LF endings.
 
@@ -157,6 +179,13 @@ All notable changes to this project are documented in this file.
   sync lost one of them everywhere. Names that differ only by trailing dots or spaces
   are now refused like case collisions. A Windows device also refuses names
   containing a backslash, which it would otherwise write as nested paths.
+
+- Renaming `notes` to `notes.` on Linux deleted the file on a Windows device, and
+  that device's next sync deleted it everywhere. A lone `notes.` or `notes ` landed
+  as `notes` there, and the next sync renamed it on every device. `CON`, `NUL` and
+  the other device names open a device rather than a file on Windows, and so does
+  `nul.txt` on Windows 10. A Windows device now refuses a tree holding any of these
+  names, as it does a backslash, and names the first one to rename.
 
 - A pull into a read-only directory no longer fails on every sync. The directory is
   writable for the pass, then gets its old mode back or the one the remote set.
@@ -193,6 +222,30 @@ All notable changes to this project are documented in this file.
   under the retired root key: the resource never opened and blocked every later
   rotation, and the recovery key never worked. Both requests now name their root key,
   and the server refuses a retired one with `409 root_key_changed`.
+
+- On a Windows server, a blob or pack removed while a download was reading it stayed
+  on disk. A deleted resource, a reclaimed link, or an erased account could leave
+  ciphertext behind that nothing removed later, and a GC that hit a pack being
+  downloaded failed. The server now opens the files it serves with delete sharing,
+  so the removal goes through and the download still finishes.
+- A sync killed while pulling into a read-only directory left it writable, and the
+  next sync pushed that mode to every device. A pull now records the modes it changes
+  in `.aqt/unlocked-dirs`, and the next sync restores them before it scans. Conflict
+  copies and merged files in a read-only directory now land too, instead of failing
+  every sync with "permission denied". Sync also fsyncs a conflict copy's directory
+  before the push that replaces the remote version the copy holds.
+- The grant-target lookup (`GET /v1/account/keys`) no longer reveals by timing which
+  emails have accounts. It derived and signed its placeholder keys only after the
+  lookup missed, so an unknown email answered about 200µs slower, and any signed-in
+  device could tell registered emails apart, on invite-only servers too. Every
+  lookup now derives them.
+
+- **Suspending an account now stops its public links.** `aqt-server admin accounts
+  disable` locked out the account's devices, but its public links kept serving
+  downloads and share pages to anyone who held them. While the account is suspended,
+  its links answer `404` like a missing link without spending a `--burn` or
+  `--max-reads` read, and `enable` brings back every link that has not expired
+  meanwhile.
 
 ### Changed
 
