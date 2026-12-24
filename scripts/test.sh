@@ -17,8 +17,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 sim='^TestMultiDeviceSim$'
+sim_half="$sim/^seed-[12]\$"
 first='^Test[A-G]'
 second='^Test[H-R]'
+sync='^TestSync'
 others="$(go list ./... | grep -vE '/(cmd/aqt|internal/server)$')"
 
 pids=()
@@ -27,10 +29,12 @@ run() {
 	pids+=("$!")
 }
 
-run "$@" -run "$sim" ./cmd/aqt
+run "$@" -run "$sim_half" ./cmd/aqt
+run "$@" -run "$sim" -skip "$sim_half" ./cmd/aqt
 run "$@" -run "$first" ./cmd/aqt
 run "$@" -run "$second" -skip "$sim" ./cmd/aqt
-run "$@" -skip "$sim|$first|$second" ./cmd/aqt
+run "$@" -run "$sync" ./cmd/aqt
+run "$@" -skip "$sim|$first|$second|$sync" ./cmd/aqt
 run "$@" ./internal/server
 # shellcheck disable=SC2086 # one argument per package
 run "$@" ${SHUFFLE:+"-shuffle=$SHUFFLE"} $others
