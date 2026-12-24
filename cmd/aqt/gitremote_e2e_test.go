@@ -621,6 +621,11 @@ func sharedAqtBinary() (string, error) {
 		}
 		cmd := exec.Command("go", "build", "-o", exe, ".")
 		cmd.Dir = "."
+		// Go keeps its build cache under HOME. In the empty test HOME this would
+		// compile every dependency again.
+		if realHome != "" {
+			cmd.Env = append(os.Environ(), "HOME="+realHome)
+		}
 		if data, err := cmd.CombinedOutput(); err != nil {
 			sharedAqtErr = fmt.Errorf("build aqt: %w\n%s", err, data)
 			return

@@ -18,6 +18,9 @@ import (
 	"github.com/aquitano/aqt-sync/internal/identity"
 )
 
+// realHome is HOME before TestMain replaces it.
+var realHome = os.Getenv("HOME")
+
 // TestMain forces the keychain off for the e2e suite so it exercises the
 // machine-bound file fallback and never reaches the real OS keychain — which on a
 // locked CI keychain (notably headless macOS) would block the `security` call.
