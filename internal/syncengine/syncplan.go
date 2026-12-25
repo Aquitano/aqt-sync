@@ -120,15 +120,23 @@ type SyncWork[T any] struct {
 
 // FileWork uses the local entries after any clean text merges.
 func (p SyncPlan) FileWork(local, remote map[string]Entry) SyncWork[Entry] {
-	return syncWork(p.Files, local, p.Base.ByPath(), remote, entryDiffers)
+	return syncWork(p.Files, local, p.Base.ByPath(), remote, func(l, r Entry) (Entry, bool) {
+		// A pull-only scan hashes a file without keeping its content, and a base entry
+		// without content is pushed as an empty file by the next mode change.
+		r.MTime = l.MTime // this device's, for the next scan
+		return r, !entryDiffers(l, r)
+	})
 }
 
 // DirWork reconciles directory existence and modes alongside the file transfers.
 func (p SyncPlan) DirWork(local, remote map[string]DirEntry) SyncWork[DirEntry] {
-	return syncWork(p.Dirs, local, p.Base.DirsByPath(), remote, dirDiffers)
+	return syncWork(p.Dirs, local, p.Base.DirsByPath(), remote, func(l, r DirEntry) (DirEntry, bool) {
+		return l, !dirDiffers(l, r)
+	})
 }
 
-func syncWork[T any](actions []Action, local, base, remote map[string]T, differs func(T, T) bool) SyncWork[T] {
+// agree reports whether two sides hold the same thing, and the base entry for it.
+func syncWork[T any](actions []Action, local, base, remote map[string]T, agree func(local, remote T) (T, bool)) SyncWork[T] {
 	w := SyncWork[T]{Merged: make(map[string]T, len(remote)), NewBase: base}
 	maps.Copy(w.Merged, remote)
 	for _, a := range actions {
@@ -160,8 +168,10 @@ func syncWork[T any](actions []Action, local, base, remote map[string]T, differs
 	// Agreement produces no action. Use the planner's equality rule here too,
 	// or a skipped mode change with identical bytes would be recorded as synced.
 	for path, l := range local {
-		if r, ok := remote[path]; ok && !differs(l, r) {
-			w.NewBase[path] = l // keep this device's mtime for the next scan
+		if r, ok := remote[path]; ok {
+			if e, same := agree(l, r); same {
+				w.NewBase[path] = e
+			}
 		}
 	}
 	for path := range w.NewBase {

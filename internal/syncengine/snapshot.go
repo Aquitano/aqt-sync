@@ -630,6 +630,9 @@ func snapshotFile(n fileNode, reuse map[string]Entry, conv crypto.ConvergenceKey
 	prev, inBase := reuse[n.rel]
 	entry.Mode = scanFileMode(n.info, prev.Mode, inBase)
 	size := n.info.Size()
+	// A base saved by v0.11.0 or older can hold a hash without its content. Reusing
+	// that entry would push an empty file.
+	inBase = inBase && (prev.Size == 0 || len(prev.Inline) > 0 || len(prev.Chunks) > 0)
 
 	// Stat fast-path: identical size, mode, and mtime means the content is unchanged,
 	// so reuse the base entry without opening the file. This skips the whole-tree

@@ -174,6 +174,54 @@ func TestSyncDirectionalDryRun(t *testing.T) {
 	assertTreeEqual(t, origin, replica)
 }
 
+// A pull-only sync that finds the same new file on both sides only hashes it. The mode
+// change after it must still push the content, also from a base an older release saved
+// without any.
+func TestSyncModeChangeAfterPullOnlyKeepsContent(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := t.TempDir(), t.TempDir()
+	h.init(origin)
+	h.sync(origin)
+	h.clone(h.folderID(origin), replica)
+	writeTree(t, origin, "same.md", "identical on both")
+	h.sync(origin)
+	writeTree(t, replica, "same.md", "identical on both")
+	h.syncOpts(replica, syncOptions{pullOnly: true})
+
+	chmodAndSync := func(mode os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(filepath.Join(replica, "same.md"), mode); err != nil {
+			t.Fatal(err)
+		}
+		h.sync(replica)
+		h.sync(origin)
+		if got := readTree(t, origin, "same.md"); got != "identical on both" {
+			t.Fatalf("after chmod %o the other device holds %q", mode, got)
+		}
+	}
+	base, err := folderstate.LoadBase(replica, app.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base.ByPath()["same.md"].Inline) == 0 {
+		t.Fatal("pull-only recorded the file without its content")
+	}
+	chmodAndSync(0o755)
+
+	if base, err = folderstate.LoadBase(replica, app.profile); err != nil {
+		t.Fatal(err)
+	}
+	for i := range base.Entries {
+		base.Entries[i].Inline, base.Entries[i].InlineAlg = nil, ""
+	}
+	base.ReconciledRoot = nil
+	if err := folderstate.SaveBase(replica, app.profile, base); err != nil {
+		t.Fatal(err)
+	}
+	chmodAndSync(0o700)
+}
+
 func TestSyncForcePreviewShowsDiscardedEdit(t *testing.T) {
 	app := &application{ctx: context.Background()}
 	h := app.newE2E(t)
