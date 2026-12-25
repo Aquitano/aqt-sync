@@ -318,11 +318,12 @@ var confirmOwnerPin = func(prompt string) error { return confirmDestructive(prom
 // server can wrap a key of its own to this account and sign it with a key it made up,
 // so the grant opens only once the user pins that owner, on a terminal after seeing the
 // claim and its fingerprint, or up front with --pin-owner naming that fingerprint.
-// Either way it is the first-use pin a share makes. A claim on an email already pinned
+// The prompt makes a first-use pin and --pin-owner a verified one. A claim on an email already pinned
 // to another account is refused.
 func askPinOwner(cl *client.Client, prof *identity.Profile, res api.GetResourceResponse, row shareRow, named ownerPin) (identity.Contact, error) {
 	if row.Attribution != attributionClaimed {
-		return identity.Contact{}, fmt.Errorf("%s is shared by %s, and the server names no email for that account, so it cannot be pinned and was not opened", row.Ref, row.sender())
+		return identity.Contact{}, fmt.Errorf("%s is shared by %s, and the server names no email for that account that is safe to show, so it was not opened. "+
+			"If you know the owner, run `aqt contacts pin <their email> --fingerprint <fingerprint>` with the fingerprint they give you, then try again", row.Ref, row.sender())
 	}
 	email, fp := api.NormalizeEmail(row.ClaimedEmail), row.ClaimedFingerprint
 	pins, err := identity.LoadContacts(prof.Name)
@@ -340,7 +341,8 @@ func askPinOwner(cl *client.Client, prof *identity.Profile, res api.GetResourceR
 		return identity.Contact{}, err
 	}
 	if keys.Handle != res.Owner || !bytes.Equal(keys.PublicKey, res.OwnerPublicKey) {
-		return identity.Contact{}, fmt.Errorf("the server's keys for %s do not belong to the account that signed %s, so it was not opened and nothing was pinned", email, row.Ref)
+		return identity.Contact{}, fmt.Errorf("the server's keys for %s do not belong to the account that signed %s, so it was not opened and nothing was pinned. "+
+			"Either the server is misreporting them, or the owner has not run `aqt login` since v0.11.0; ask them to, then try again", email, row.Ref)
 	}
 	if named.fingerprint != "" {
 		if !fingerprintMatches(named.fingerprint, fp) {

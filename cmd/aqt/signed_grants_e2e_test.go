@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -853,6 +854,10 @@ func TestUnshareWithALostResponseSaysHowToRecover(t *testing.T) {
 	})
 	if !strings.Contains(listing, "carol@example.com (unsigned)") {
 		t.Fatalf("share ls after the committed rotation should mark carol (unsigned):\n%s", listing)
+	}
+	// Scripts feed grantees back into `share --with`, so the mark has its own field.
+	if row := app.shareListRows(t)[id]; !slices.Contains(row.Grantees, "carol@example.com") || !slices.Equal(row.Unsigned, []string{"carol@example.com"}) {
+		t.Fatalf("share ls --json after the committed rotation = %+v, want carol bare in grantees and alone in unsigned", row)
 	}
 	if err := app.runShareWith(id, "carol@example.com"); err != nil {
 		t.Fatalf("share with carol again: %v", err)
