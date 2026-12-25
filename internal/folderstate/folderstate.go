@@ -60,6 +60,13 @@ type State struct {
 	// every sync, and required by LoadState: an absent pin would silently disable
 	// the guard.
 	RemoteVersion int `json:"remoteVersion,omitempty"`
+	// RemoteSeq and RemoteRoot are the sealed write counter and root hash of the last
+	// folder root this machine integrated (syncengine.TreeRoot.Seq and Root.ID). The
+	// server can report any version it likes, but it cannot seal a root, so these are
+	// what catch a server replaying an old state under a new version. Zero until the
+	// folder's first sequenced root is seen.
+	RemoteSeq  int    `json:"remoteSeq,omitempty"`
+	RemoteRoot string `json:"remoteRoot,omitempty"`
 	// A one-way sync can advance the rollback pin without applying remote changes.
 	// BaseVersion is zero when we need a tree comparison to know what is pending.
 	BaseVersion  int   `json:"baseVersion,omitempty"`
@@ -69,6 +76,7 @@ type State struct {
 // A one-way sync can confirm the whole base without advancing the two-way timestamp.
 type SyncResult struct {
 	Version     int
+	Root        syncengine.TreeRoot
 	BaseCurrent bool
 	Full        bool
 }
@@ -82,6 +90,7 @@ func RecordSync(root string, result SyncResult) {
 	}
 	prev := st
 	st.RemoteVersion = result.Version
+	st.RemoteSeq, st.RemoteRoot = result.Root.Seq, result.Root.Root.ID
 	st.BaseVersion = 0
 	if result.BaseCurrent {
 		st.BaseVersion = result.Version

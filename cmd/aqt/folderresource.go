@@ -124,7 +124,7 @@ func newBatchNodeFetcher(cl *client.Client, seed map[string][]byte) func([]strin
 
 type folderCommit struct {
 	api.PutResourceResponse
-	root crypto.Chunk
+	root syncengine.TreeRoot
 }
 
 // createFolder registers a new folder resource. The create seals unbound — the id
@@ -135,6 +135,7 @@ func (app *application) createFolder(cl *client.Client, conv crypto.ConvergenceK
 	if err != nil {
 		return folderCommit{}, err
 	}
+	root.Seq = 1
 	blob, err := syncengine.SealTreeRoot(root, ck, "")
 	if err != nil {
 		return folderCommit{}, err
@@ -155,7 +156,7 @@ func (app *application) createFolder(cl *client.Client, conv crypto.ConvergenceK
 		Visibility: api.Private, Blob: blob, EncryptedMeta: metaBlob,
 		WrappedKey:  &wrapped,
 		IdentityKey: crypto.IdentityKey(mk),
-		MinClient:   api.CapabilityIDBinding, // the bind below seals root and meta id-bound (v2)
+		MinClient:   api.CapabilitySequencedRoots,
 	}
 	resp, err := cl.PutResource(req)
 	if err != nil {
@@ -164,7 +165,7 @@ func (app *application) createFolder(cl *client.Client, conv crypto.ConvergenceK
 	resp, err = bindCreated(cl, req, resp, ck, metaJSON, func(id string) (crypto.SealedBlob, error) {
 		return syncengine.SealTreeRoot(root, ck, id)
 	})
-	return folderCommit{resp, root.Root}, err
+	return folderCommit{resp, root}, err
 }
 
 // gcRearmThreshold is how long a push may run before the pre-PUT chunk re-check
@@ -209,11 +210,15 @@ func rearmUploadedChunks(check func([]string) ([]string, error), ids []string, s
 // refs would otherwise cap folder size at the wire header. A public resource, and
 // a private one carrying grants this device did not know about (the server
 // refuses the refs-less write), send the full set as its readers' fetch scope.
-func (app *application) putFolderUpdate(cl *client.Client, conv crypto.ConvergenceKey, id string, vis api.Visibility, m syncengine.Manifest, meta crypto.SealedBlob, ck crypto.ContentKey, mk crypto.MasterKey, expectedVersion int) (folderCommit, error) {
+//
+// seq is the counter sealed into the new root: one more than the root this update
+// replaces.
+func (app *application) putFolderUpdate(cl *client.Client, conv crypto.ConvergenceKey, id string, vis api.Visibility, m syncengine.Manifest, meta crypto.SealedBlob, ck crypto.ContentKey, mk crypto.MasterKey, expectedVersion, seq int) (folderCommit, error) {
 	root, refs, err := app.uploadTreeObjects(cl, conv, m)
 	if err != nil {
 		return folderCommit{}, err
 	}
+	root.Seq = seq
 	blob, err := syncengine.SealTreeRoot(root, ck, id)
 	if err != nil {
 		return folderCommit{}, err
@@ -229,7 +234,7 @@ func (app *application) putFolderUpdate(cl *client.Client, conv crypto.Convergen
 	req := api.PutResourceRequest{
 		ID: id, Visibility: vis, Blob: blob, EncryptedMeta: metaBlob,
 		WrappedKey: &wrapped, ChunkRefs: refs, ExpectedVersion: expectedVersion,
-		MinClient: api.CapabilityIDBinding, // TreeRoot and meta are sealed id-bound (v2)
+		MinClient: api.CapabilitySequencedRoots,
 	}
 	if vis == api.Private {
 		req.ChunkRefs = nil
@@ -239,5 +244,5 @@ func (app *application) putFolderUpdate(cl *client.Client, conv crypto.Convergen
 		req.ChunkRefs = refs
 		resp, err = cl.PutResource(req)
 	}
-	return folderCommit{resp, root.Root}, err
+	return folderCommit{resp, root}, err
 }

@@ -39,6 +39,7 @@ type applyCtx struct {
 	meta       crypto.SealedBlob // the resource's existing sealed metadata, carried forward
 	visibility api.Visibility    // the resource's current visibility, carried forward (a shared folder stays shared)
 	version    int
+	remoteRoot syncengine.TreeRoot // the sealed root this pass read; its Seq is what a push builds on
 	id         string
 	mode       conflictMode     // conflictCopy preserves the remote side of each conflict as a copy
 	host       string           // sanitized hostname stamped into conflict-copy names (copy mode)
@@ -251,7 +252,7 @@ func (app *application) pushMergedManifest(c applyCtx, st applyState) (folderCom
 	if err := rearmUploadedChunks(c.cl.CheckChunks, distinctChunkIDs(manifest.Entries), c.pushStart); err != nil {
 		return folderCommit{}, err
 	}
-	resp, err := app.putFolderUpdate(c.cl, c.conv, c.id, c.visibility, manifest, c.meta, c.ck, c.mk, c.version)
+	resp, err := app.putFolderUpdate(c.cl, c.conv, c.id, c.visibility, manifest, c.meta, c.ck, c.mk, c.version, c.remoteRoot.Seq+1)
 	if err != nil {
 		return folderCommit{}, err // client.ErrConflict on a stale version: retried by the caller
 	}
@@ -485,11 +486,11 @@ func (st applyState) baseMatchesTree() bool {
 // The final base includes converged paths and local mtimes even when no actions
 // were planned. Only a complete match with the committed tree permits reuse:
 // partial directions, ignored paths and late conflicts can all leave gaps.
-func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersion int, root *crypto.Chunk, full bool) error {
+func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersion int, root syncengine.TreeRoot, full bool) error {
 	next := manifestFrom(st.newBase, syncedVersion)
 	next.Dirs = dirsFrom(st.newBaseDirs)
 	if st.baseMatchesTree() {
-		next.ReconciledRoot = root
+		next.ReconciledRoot = &root.Root
 	}
 	prev := c.previous
 	newRoot := next.ReconciledRoot != nil && (prev == nil || !sameTreeRoot(prev.ReconciledRoot, next.ReconciledRoot))
@@ -500,6 +501,7 @@ func (app *application) persistSyncState(c applyCtx, st applyState, syncedVersio
 	}
 	folderstate.RecordSync(c.root, folderstate.SyncResult{
 		Version:     syncedVersion,
+		Root:        root,
 		BaseCurrent: next.ReconciledRoot != nil,
 		Full:        full,
 	})
@@ -557,13 +559,13 @@ func (app *application) applySync(c applyCtx, plan syncengine.SyncPlan) error {
 		return err
 	}
 
-	syncedVersion, syncedRoot := c.version, c.remote.ReconciledRoot
+	syncedVersion, syncedRoot := c.version, c.remoteRoot
 	if remoteChanged {
 		commit, err := app.pushMergedManifest(c, st)
 		if err != nil {
 			return err
 		}
-		syncedVersion, syncedRoot = commit.Version, &commit.root
+		syncedVersion, syncedRoot = commit.Version, commit.root
 	}
 
 	landedMerges, mergeConflicts, err := landCleanMerges(c, cleanMerges, baseByPath, st.newBase)
