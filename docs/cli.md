@@ -188,8 +188,19 @@ Comparison commands are easy to confuse, so each one names what it compares:
 | `aqt diff --against=remote` | current remote | working tree | how these two states differ, right now |
 | `aqt snapshot diff <id>` | a snapshot | live resource, or a second snapshot | how a past state differs from another |
 
-`status` is base-relative and reports two independent halves, so a path can appear in
-both when each side moved. Neither command replaces the other.
+`status` compares each side with the base, so a path can appear in both lists.
+After a push-only sync, the client can know the latest server version and still
+have downloads pending. When the base cannot confirm that version, `status`
+uses the unlocked session to compare files. If it cannot check either way,
+it omits the incoming report and prints a warning on stderr.
+
+`aqt sync --dry-run` honors `--push-only` and `--pull-only`. Conflicts that
+would block the sync still appear. If every change is in the other direction,
+the text preview reports how many operations it skipped and `--json` returns
+`[]`. Each rename includes its direction (`push` or `pull`) in the text
+preview and the JSON `direction` field. With `--force`, a local deletion
+that discards a remote edit appears as `delete-remote`, even if the original
+file moved to a new name locally.
 
 Every `diff` mode is read-only: nothing is uploaded, nothing lands in the working
 tree, and neither `.aqt/base.json` nor the recorded remote version is touched, so a

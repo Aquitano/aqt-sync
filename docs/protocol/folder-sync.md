@@ -322,6 +322,12 @@ disagree about what counts as a change. A symlink's own permission bits are excl
 from that rule: a scan never records them and apply never sets them, so comparing
 them would manufacture a difference no side could resolve.
 
+`SyncPolicy.Plan` reconciles files and directories together before applying the
+requested direction. Both the preview and the apply step use the resulting
+`SyncPlan`. A skipped change stays pending in the base, including a change to
+permissions alone. Preview groups matching additions and deletions as renames
+after filtering by direction.
+
 **Portability guards.** Permission bits are a POSIX attribute. Windows synthesizes
 them from the read-only flag (0666/0444 for files, 0777 for directories), so a
 Windows scan carries the last-synced mode forward instead of recording the synthetic
@@ -374,6 +380,15 @@ server. A profile that was re-logged into a different account is likewise refuse
 If the recorded profile itself starts talking to a different server — a migration, or
 a restore under a new URL — the folder follows the profile, because the account key
 and not the URL is the identity, and records the move.
+
+`remoteVersion` guards against a server rollback. The optional `baseVersion`
+records which server version the base represents. A one-way sync can confirm
+that version when nothing was skipped. A partial apply or paths carried over
+from the base can leave it unknown.
+In that case a matching rollback pin alone cannot establish that the folder
+is current. The optional `lastFullSync` records Unix seconds for the last
+successful two-way sync without unreadable paths. Neither field is required
+to open a folder created by an earlier release.
 
 The binding is on the account's owner handle, not its signing key, so
 `aqt passphrase rotate-root` — which mints a new signing key on every device — does

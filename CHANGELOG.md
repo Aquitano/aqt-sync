@@ -36,6 +36,15 @@ All notable changes to this project are documented in this file.
 
 ### Fixed
 
+- **A mode change could empty a file on every other device.** A pull-only sync that
+  found the same new file on both sides recorded it without its content. The next
+  `chmod` of that file then pushed an empty one, with no error. The content is now
+  recorded, and a folder already in this state reads the file again before pushing.
+- **`aqt sync --dry-run` could differ from the sync.** A push-only preview listed
+  downloads the sync skips, and a forced rename could hide that it deletes a file
+  another device had edited. Both now use one plan, and renames show their direction.
+  `aqt status` also reports downloads that a push-only sync left behind.
+
 - Signup and the login challenge stored an email of any length up to the 64 KiB
   request body, uncharged and before any credential was checked. Both now refuse one
   over 254 bytes, the longest address mail can be delivered to.

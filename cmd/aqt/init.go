@@ -144,7 +144,7 @@ var commitInitState = func(abs string, prof *identity.Profile, resp api.PutResou
 	if err := folderstate.SaveState(abs, folderstate.State{
 		ID: resp.ID, Server: prof.Server,
 		Profile: profileName, Account: account, Fingerprint: fingerprint,
-		RemoteVersion: resp.Version,
+		RemoteVersion: resp.Version, BaseVersion: resp.Version,
 	}); err != nil {
 		return err
 	}

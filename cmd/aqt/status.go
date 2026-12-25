@@ -110,10 +110,40 @@ func skippedPaths(skipped []syncengine.SkippedPath) []string {
 	return paths
 }
 
+type incomingState string
+
+const (
+	incomingUnknown  incomingState = ""
+	incomingCurrent  incomingState = "up-to-date"
+	incomingAhead    incomingState = "ahead"
+	incomingRollback incomingState = "rollback"
+)
+
+func remoteFreshness(st folderstate.State, version int) incomingState {
+	switch {
+	case version < st.RemoteVersion:
+		return incomingRollback
+	case version > st.RemoteVersion:
+		return incomingAhead
+	case version == st.BaseVersion:
+		return incomingCurrent
+	default:
+		// Older clients and partial syncs can pin a version without pulling it.
+		return incomingUnknown
+	}
+}
+
+func incomingFileState(inc changeSet) incomingState {
+	if inc.total() == 0 {
+		return incomingCurrent
+	}
+	return incomingAhead
+}
+
 // incomingReport is the server-side half of `status`: whether the server holds
 // changes this machine has not pulled, at entry level when the folder key is at hand.
 type incomingReport struct {
-	State         string              `json:"state"` // "up-to-date" | "ahead" | "rollback"
+	State         incomingState       `json:"state"`
 	AheadBy       int                 `json:"aheadBy,omitempty"`
 	ServerVersion int                 `json:"serverVersion,omitempty"` // set on rollback
 	SeenVersion   int                 `json:"seenVersion,omitempty"`   // set on rollback
@@ -151,37 +181,30 @@ func (app *application) collectIncoming(root string, base syncengine.Manifest, i
 		return nil
 	}
 
-	// Cheap freshness compare first: RemoteVersion is the server version this machine
-	// last integrated (recorded by every init/clone/sync), so the resource header alone
-	// answers "is the server ahead?" — no folder key, no tree walk.
-	switch {
-	case res.Version < st.RemoteVersion:
-		return &incomingReport{State: "rollback", ServerVersion: res.Version, SeenVersion: st.RemoteVersion}
-	case res.Version == st.RemoteVersion:
-		return &incomingReport{State: "up-to-date"}
+	state := remoteFreshness(st, res.Version)
+	switch state {
+	case incomingRollback:
+		return &incomingReport{State: state, ServerVersion: res.Version, SeenVersion: st.RemoteVersion}
+	case incomingCurrent:
+		return &incomingReport{State: state}
 	}
 
-	// The server is ahead. Try for a entry-level breakdown; it needs the folder key,
-	// available without a prompt only when a session is already unlocked.
-	{
-		if mk, ok := identity.LoadSession(prof.Name); ok {
-			defer mk.Wipe()
-			if inc, ierr := incomingFiles(cl, res, base, ignored, mk); ierr == nil {
-				state := "ahead"
-				if inc.total() == 0 {
-					state = "up-to-date"
-				}
-				return &incomingReport{
-					State: state, Files: true,
-					Added: inc.added, Modified: inc.modified, Deleted: inc.deleted,
-					Renamed: inc.renamed, Changes: inc.changes,
-				}
+	if mk, ok := identity.LoadSession(prof.Name); ok {
+		defer mk.Wipe()
+		if inc, ierr := incomingFiles(cl, res, base, ignored, mk); ierr == nil {
+			return &incomingReport{
+				State: incomingFileState(inc), Files: true,
+				Added: inc.added, Modified: inc.modified, Deleted: inc.deleted,
+				Renamed: inc.renamed, Changes: inc.changes,
 			}
 		}
 	}
 
-	// Fallback: the server advanced but we cannot (or need not) enumerate the files.
-	return &incomingReport{State: "ahead", AheadBy: res.Version - st.RemoteVersion}
+	if state == incomingAhead {
+		return &incomingReport{State: state, AheadBy: res.Version - st.RemoteVersion}
+	}
+	fmt.Fprintln(os.Stderr, "unable to confirm incoming changes against the local base")
+	return nil
 }
 
 // printIncomingReport renders collectIncoming's result for the human status view.
@@ -190,10 +213,10 @@ func printIncomingReport(rep *incomingReport) {
 		return
 	}
 	switch {
-	case rep.State == "rollback":
+	case rep.State == incomingRollback:
 		fmt.Printf("server reports an older version (%d < %d): it may have been restored from a backup; run `aqt sync`\n",
 			rep.ServerVersion, rep.SeenVersion)
-	case rep.State == "up-to-date":
+	case rep.State == incomingCurrent:
 		fmt.Println("up to date with the server")
 	case rep.Files:
 		printIncoming(changeSet{
@@ -217,7 +240,11 @@ func incomingFiles(cl *client.Client, res api.GetResourceResponse, base syncengi
 	if err != nil {
 		return changeSet{}, err
 	}
-	return newChangeSet(syncengine.Diff(withoutPaths(base, ignored), withoutPaths(remote, ignored))), nil
+	return incomingChanges(base, remote, ignored), nil
+}
+
+func incomingChanges(base, remote syncengine.Manifest, ignored map[string]bool) changeSet {
+	return newChangeSet(syncengine.Diff(withoutPaths(base, ignored), withoutPaths(remote, ignored)))
 }
 
 func withoutPaths(m syncengine.Manifest, paths map[string]bool) syncengine.Manifest {

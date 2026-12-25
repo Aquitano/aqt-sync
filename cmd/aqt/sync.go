@@ -265,10 +265,22 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 	if err != nil {
 		return err
 	}
-	if mode == conflictCopy || mode == conflictMerge {
+	preserveRemote := mode == conflictCopy || mode == conflictMerge
+	if preserveRemote {
 		if err := validateResolvingMode(opts, mode); err != nil {
 			return err
 		}
+	}
+	var policy syncengine.SyncPolicy
+	if opts.force {
+		policy.Conflicts = syncengine.ForceLocal
+	} else if preserveRemote {
+		policy.Conflicts = syncengine.PreserveRemote
+	}
+	if opts.pushOnly {
+		policy.Direction = syncengine.PushOnly
+	} else if opts.pullOnly {
+		policy.Direction = syncengine.PullOnly
 	}
 	selector, err := cfg.ChunkSelector()
 	if err != nil {
@@ -330,7 +342,7 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 	// so copies made in the same run share a suffix and a retry does not re-time them.
 	var copyHost string
 	var copyMemo conflictCopyMemo
-	if mode == conflictCopy || mode == conflictMerge {
+	if preserveRemote {
 		copyHost = conflictHost()
 		copyMemo = conflictCopyMemo{}
 	}
@@ -346,10 +358,10 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 			return err
 		}
 		defer rs.ck.Wipe()
-		var planBase syncengine.Manifest
+		var planBase *syncengine.Manifest
 		var reuse *baseTree
 		if rs.trustBase {
-			planBase, reuse = base, &tree
+			planBase, reuse = &base, &tree
 		}
 		remote, err := openRemoteTreeReusingBase(cl, rs.res.Blob, rs.ck, sess.st.ID, reuse)
 		if errors.Is(err, client.ErrNotFound) {
@@ -367,51 +379,37 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 		}
 		// Only exact agreement on all three sides makes the plan and the
 		// base update redundant. A metadata-only version bump still moves the pin.
-		if !opts.dryRun && !planBase.LegacyBase && sameTreeRoot(planBase.ReconciledRoot, remote.ReconciledRoot) && sameBaseEntries(planBase, local) {
+		if !opts.dryRun && planBase != nil && !planBase.LegacyBase && sameTreeRoot(planBase.ReconciledRoot, remote.ReconciledRoot) && sameBaseEntries(*planBase, local) {
 			if syncengine.CaseInsensitiveDir(root) {
 				if err := refuseCaseCollisions(remote.Entries, remote.Dirs); err != nil {
 					return err
 				}
 			}
-			folderstate.RecordRemoteVersion(root, rs.res.Version)
+			folderstate.RecordSync(root, folderstate.SyncResult{
+				Version:     rs.res.Version,
+				BaseCurrent: true,
+				Full:        policy.Direction == syncengine.TwoWay && len(local.Skipped) == 0,
+			})
 			app.summarize(nil, nil, nil, []string{})
 			return nil
 		}
-		// With no trusted base, reconcile from scratch: one-sided differences are
-		// ambiguous and become conflicts to review rather than silent adds/deletes.
-		var actions []syncengine.Action
-		var dirActions []syncengine.Action
-		if rs.trustBase {
-			actions = syncengine.Plan(local, base, remote)
-			dirActions = syncengine.PlanDirs(local, base, remote)
-			syncengine.MarkTypeClashes(actions, dirActions, local)
-			if err := syncengine.MarkUntrackedDirClashes(root, actions, dirActions, local); err != nil {
-				return err
-			}
-			syncengine.KeepParents(actions, dirActions, local)
-		} else {
-			actions = syncengine.PlanReconcile(local, remote)
-			dirActions = syncengine.PlanDirsReconcile(local, remote)
-		}
-		if opts.dryRun {
-			acts, dacts, renames := coalescePlanRenames(actions, dirActions, local, base, remote)
-			if mode == conflictCopy {
-				return app.printCopyPlan(root, acts, dacts, renames, remote, copyHost, syncStart)
-			}
-			return app.printPlan(acts, dacts, renames)
-		}
-		// Copy mode resolves conflicts local-wins (like --force) after preserving the
-		// remote side as a copy, so it must not abort on them.
-		if err := app.abortOnConflicts(actions, dirActions, opts.force || mode == conflictCopy || mode == conflictMerge); err != nil {
+		plan, err := policy.Plan(root, local, planBase, remote)
+		if err != nil {
 			return err
 		}
+		if opts.dryRun {
+			var copies []conflictCopyItem
+			if mode == conflictCopy {
+				copies = planConflictCopies(root, plan.Files, remote.ByPath(), copyHost, syncStart, nil)
+			}
+			return app.printPlan(plan, local, remote, copies)
+		}
 		return app.applySync(applyCtx{
-			root: root, cl: cl, opts: opts,
-			base: planBase, trustBase: rs.trustBase, local: local, remote: remote,
+			root: root, cl: cl, previous: planBase, local: local, remote: remote,
 			conv: conv, ck: rs.ck, mk: sess.mk, meta: rs.res.EncryptedMeta,
 			visibility: rs.res.Visibility, version: rs.res.Version, id: sess.st.ID,
 			mode: mode, host: copyHost, now: syncStart, pushStart: pushStart, copyMemo: copyMemo, selector: selector,
-		}, actions, dirActions)
+		}, plan)
 	}
 
 	return reconcileWithRetry(reconcile)
@@ -463,29 +461,7 @@ func dirArg(args []string) string {
 	return "."
 }
 
-// abortOnConflicts refuses a sync that has both-sides changes it cannot auto-resolve,
-// unless --force (local wins) was given. Directory conflicts count too: a directory mode
-// or existence that diverged on both sides is surfaced like a file conflict rather than
-// silently taking local, so the user is told before anything is applied.
-func (app *application) abortOnConflicts(actions []syncengine.Action, dirActions []syncengine.Action, force bool) error {
-	if force {
-		return nil
-	}
-	var conflicts []string
-	for _, a := range actions {
-		if a.Kind == syncengine.Conflict {
-			conflicts = append(conflicts, a.Path)
-		}
-	}
-	for _, a := range dirActions {
-		if a.Kind == syncengine.Conflict {
-			conflicts = append(conflicts, a.Path)
-		}
-	}
-	if len(conflicts) == 0 {
-		return nil
-	}
-	sort.Strings(conflicts)
+func (app *application) reportSyncConflicts(conflicts []string) error {
 	if app.json {
 		_ = printJSON(map[string]any{"conflicts": conflicts})
 	} else {
@@ -495,91 +471,48 @@ func (app *application) abortOnConflicts(actions []syncengine.Action, dirActions
 }
 
 // planLine is one dry-run plan entry as emitted by `sync --dry-run --json`. Renames
-// use action "rename" with from/to; a copy-mode conflict carries the copy path.
+// include direction and both paths. A copy-mode conflict carries the copy path.
 type planLine struct {
-	Action string `json:"action"`
-	Path   string `json:"path,omitempty"`
-	From   string `json:"from,omitempty"`
-	To     string `json:"to,omitempty"`
-	Dir    bool   `json:"dir,omitempty"`
-	Copy   string `json:"copy,omitempty"`
+	Action    string `json:"action"`
+	Direction string `json:"direction,omitempty"`
+	Path      string `json:"path,omitempty"`
+	From      string `json:"from,omitempty"`
+	To        string `json:"to,omitempty"`
+	Dir       bool   `json:"dir,omitempty"`
+	Copy      string `json:"copy,omitempty"`
 }
 
-func printPlanJSON(lines []planLine) error {
-	if lines == nil {
-		lines = []planLine{}
+func (app *application) printPlan(plan syncengine.SyncPlan, local, remote syncengine.Manifest, copies []conflictCopyItem) error {
+	actions, dirActions, lines := coalescePlanRenames(plan, local, remote)
+	copyPaths := make(map[string]string, len(copies))
+	for _, c := range copies {
+		copyPaths[c.orig] = c.entry.Path
 	}
-	return printJSON(lines)
-}
-
-func (app *application) printPlan(actions []syncengine.Action, dirActions []syncengine.Action, renames []syncengine.Rename) error {
-	if app.json {
-		var lines []planLine
-		for _, r := range renames {
-			lines = append(lines, planLine{Action: "rename", From: r.From, To: r.To, Dir: r.Dir})
-		}
-		for _, a := range actions {
+	for _, a := range actions {
+		if cp, ok := copyPaths[a.Path]; ok {
+			lines = append(lines, planLine{Action: "conflict-copy", Path: a.Path, Copy: cp})
+		} else {
 			lines = append(lines, planLine{Action: string(a.Kind), Path: a.Path})
 		}
-		for _, a := range dirActions {
-			lines = append(lines, planLine{Action: string(a.Kind), Path: a.Path, Dir: true})
-		}
-		return printPlanJSON(lines)
-	}
-	if len(actions) == 0 && len(dirActions) == 0 && len(renames) == 0 {
-		fmt.Println("already in sync")
-		return nil
-	}
-	for _, r := range renames {
-		fmt.Printf("%-13s %s\n", "renamed", renameArrow(r))
-	}
-	for _, a := range actions {
-		fmt.Printf("%-13s %s\n", a.Kind, a.Path)
-	}
-	for _, a := range dirActions {
-		fmt.Printf("%-13s %s/\n", a.Kind, a.Path) // trailing slash marks a directory
-	}
-	return nil
-}
-
-// printCopyPlan is the dry-run report for --conflicts=copy: it renders like printPlan
-// but shows each content conflict as the copy it would create (conflict-copy
-// <path> -> <copy-path>) rather than a bare "conflict", without writing anything. A
-// conflict with no remote bytes (local edit vs remote delete) has no copy, so it is
-// shown as a plain conflict. Directory conflicts carry no copy (they resolve
-// local-wins) and pass through unchanged.
-func (app *application) printCopyPlan(root string, actions []syncengine.Action, dirActions []syncengine.Action, renames []syncengine.Rename, remote syncengine.Manifest, host string, now time.Time) error {
-	if !app.json && len(actions) == 0 && len(dirActions) == 0 && len(renames) == 0 {
-		fmt.Println("already in sync")
-		return nil
-	}
-	var lines []planLine
-	for _, r := range renames {
-		lines = append(lines, planLine{Action: "rename", From: r.From, To: r.To, Dir: r.Dir})
-	}
-	remoteByPath := remote.ByPath()
-	taken := takenPaths(remoteByPath) // same collision set the real apply uses
-	for _, a := range actions {
-		if a.Kind == syncengine.Conflict {
-			if _, ok := remoteByPath[a.Path]; ok {
-				cp := conflictCopyPath(root, a.Path, host, now, taken)
-				taken[cp] = true
-				lines = append(lines, planLine{Action: "conflict-copy", Path: a.Path, Copy: cp})
-				continue
-			}
-		}
-		lines = append(lines, planLine{Action: string(a.Kind), Path: a.Path})
 	}
 	for _, a := range dirActions {
 		lines = append(lines, planLine{Action: string(a.Kind), Path: a.Path, Dir: true})
 	}
 	if app.json {
-		return printPlanJSON(lines)
+		return printJSON(lines)
+	}
+	if len(lines) == 0 {
+		if plan.Skipped > 0 {
+			fmt.Printf("no changes in this direction (%d skipped)\n", plan.Skipped)
+		} else {
+			fmt.Println("already in sync")
+		}
+		return nil
 	}
 	for _, l := range lines {
 		switch {
 		case l.Action == "rename":
-			fmt.Printf("%-13s %s\n", "renamed", renameArrow(syncengine.Rename{From: l.From, To: l.To, Dir: l.Dir}))
+			fmt.Printf("%-13s %s (%s)\n", "renamed", renameArrow(syncengine.Rename{From: l.From, To: l.To, Dir: l.Dir}), l.Direction)
 		case l.Copy != "":
 			fmt.Printf("%-13s %s -> %s\n", l.Action, l.Path, l.Copy)
 		case l.Dir:
@@ -598,10 +531,16 @@ func (app *application) printCopyPlan(root string, actions []syncengine.Action, 
 // A whole-directory move also swallows its now-redundant directory actions
 // (DetectRenames only coalesces a dir when its tracked dirs move with modes
 // intact, so those actions carry no information beyond the rename).
-func coalescePlanRenames(actions []syncengine.Action, dirActions []syncengine.Action, local, base, remote syncengine.Manifest) ([]syncengine.Action, []syncengine.Action, []syncengine.Rename) {
+func coalescePlanRenames(plan syncengine.SyncPlan, local, remote syncengine.Manifest) ([]syncengine.Action, []syncengine.Action, []planLine) {
+	actions, dirActions, base := plan.Files, plan.Dirs, plan.Base
 	baseBy := base.ByPath()
 	var upAdds, upDels, downAdds, downDels []string
 	for _, a := range actions {
+		// Moving a file locally while another device edits it is destructive
+		// under --force. Keep the deletion of the edited file visible.
+		if _, conflict := slices.BinarySearch(plan.Conflicts, a.Path); conflict {
+			continue
+		}
 		switch a.Kind {
 		case syncengine.Upload:
 			if _, ok := baseBy[a.Path]; !ok {
@@ -619,8 +558,9 @@ func coalescePlanRenames(actions []syncengine.Action, dirActions []syncengine.Ac
 	}
 	localRen, _, _ := syncengine.DetectRenames(upAdds, upDels, local, base)
 	remoteRen, _, _ := syncengine.DetectRenames(downAdds, downDels, remote, base)
+	lines := make([]planLine, 0, len(actions)+len(dirActions))
 	if len(localRen)+len(remoteRen) == 0 {
-		return actions, dirActions, nil
+		return actions, dirActions, lines
 	}
 
 	coversAdded := func(r syncengine.Rename, path string) bool {
@@ -652,13 +592,20 @@ func coalescePlanRenames(actions []syncengine.Action, dirActions []syncengine.Ac
 	}
 	keepDirs := dirActions[:0:0]
 	for _, a := range dirActions {
-		if !renameCovers(a.Kind, localRen, remoteRen, a.Path, dirCoversAdded, dirCoversDeleted) {
+		_, conflict := slices.BinarySearch(plan.Conflicts, a.Path)
+		if conflict || !renameCovers(a.Kind, localRen, remoteRen, a.Path, dirCoversAdded, dirCoversDeleted) {
 			keepDirs = append(keepDirs, a)
 		}
 	}
-	renames := slices.Concat(localRen, remoteRen)
-	sort.Slice(renames, func(i, j int) bool { return renames[i].From < renames[j].From })
-	return keepActions, keepDirs, renames
+	addRenames := func(direction string, renames []syncengine.Rename) {
+		for _, r := range renames {
+			lines = append(lines, planLine{Action: "rename", Direction: direction, From: r.From, To: r.To, Dir: r.Dir})
+		}
+	}
+	addRenames("push", localRen)
+	addRenames("pull", remoteRen)
+	sort.Slice(lines, func(i, j int) bool { return lines[i].From < lines[j].From })
+	return keepActions, keepDirs, lines
 }
 
 // renameCovers reports whether a detected rename subsumes an action of the given
