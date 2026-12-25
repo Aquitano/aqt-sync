@@ -13,6 +13,7 @@ import (
 	"github.com/aquitano/aqt-sync/internal/crypto"
 	"github.com/aquitano/aqt-sync/internal/cryptotest"
 	"github.com/aquitano/aqt-sync/internal/server"
+	"github.com/aquitano/aqt-sync/internal/storetest"
 )
 
 // TestResourceRawWireRoundTrip drives the real Client against the real router: the
@@ -20,7 +21,7 @@ import (
 // identical), and a compressible JSON reply comes back through net/http's
 // transparent gzip without any client-side decompression code.
 func TestResourceRawWireRoundTrip(t *testing.T) {
-	store, err := server.OpenStore(t.TempDir())
+	store, err := server.OpenStore(storetest.Dir(t, server.OpenStore))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
