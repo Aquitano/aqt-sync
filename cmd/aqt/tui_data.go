@@ -46,19 +46,31 @@ type tuiUnlockResultMsg struct {
 // tuiLocalMsg is the offline half of the files panel: working tree vs base,
 // plus any conflict copies a previous `sync --conflicts=copy` left on disk.
 type tuiLocalMsg struct {
+	seq       int
 	changes   changeSet
 	conflicts []string
+	skipped   []syncengine.SkippedPath
 	err       error
 }
 
 // tuiRemoteMsg is the server half: version freshness plus, when the folder key
 // allows it, the entry-level incoming diff.
 type tuiRemoteMsg struct {
-	note      string // one-line freshness verdict for the status panel
-	stale     bool   // server is behind our pin (restored from backup?)
+	seq       int
+	state     incomingState
+	version   int
+	folder    folderstate.State
 	incoming  changeSet
-	fileLevel bool // incoming carries per-file paths, not just a version delta
+	conflicts []string
 	err       error
+}
+
+func (r tuiRemoteMsg) needsRefreshAfterEdit() bool {
+	if r.version == 0 {
+		return r.err == nil // supersede an in-flight check, but don't retry an offline server on every edit
+	}
+	// A clean comparison can hide remote edits that a new .aqtignore rule exposes.
+	return r.state != incomingRollback && r.version != r.folder.BaseVersion
 }
 
 type tuiResourcesMsg struct {
@@ -67,6 +79,7 @@ type tuiResourcesMsg struct {
 }
 
 type tuiSnapshotsMsg struct {
+	seq  int
 	rows []snapshotRow
 	err  error
 }
@@ -114,6 +127,7 @@ func (e *tuiPublicLinkError) Unwrap() error { return e.Err }
 
 type tuiFsEventMsg struct{}
 type tuiFsSettledMsg struct{ seq int }
+type tuiFolderChangedMsg struct{ seq int }
 
 // --- loaders (each runs in its own goroutine via tea.Cmd) ---
 
@@ -140,12 +154,15 @@ type tuiStatusScan struct {
 
 // Each refresh shares one lazy scan. Local results never wait for the server,
 // and a remote-only refresh needs the scan only when the server is ahead.
-func (c *tuiCtx) statusCmds() (local, remote tea.Cmd) {
+func (c *tuiCtx) statusCmds(seq int, cached *folderstate.State) (local, remote tea.Cmd) {
 	root, profile := c.root, c.app.profile
 	scan := sync.OnceValues(func() (tuiStatusScan, error) {
-		base, err := folderstate.LoadBase(root, profile)
+		base, present, err := folderstate.ReadBase(root, profile)
 		if err != nil {
 			return tuiStatusScan{}, err
+		}
+		if !present {
+			return tuiStatusScan{}, errSyncNoBase
 		}
 		s := tuiStatusScan{base: base}
 		s.local, err = syncengine.ScanReusingWithPaths(root, &base, false, func(path string) {
@@ -156,48 +173,62 @@ func (c *tuiCtx) statusCmds() (local, remote tea.Cmd) {
 		return s, err
 	})
 	local = func() tea.Msg {
+		if cached != nil {
+			if current, err := folderstate.LoadState(root); err != nil || current != *cached {
+				return tuiFolderChangedMsg{seq}
+			}
+		}
 		s, err := scan()
 		if err != nil {
-			return tuiLocalMsg{err: err}
+			return tuiLocalMsg{seq: seq, err: err}
 		}
 		return tuiLocalMsg{
+			seq: seq, skipped: s.local.Skipped,
 			changes:   newChangeSet(syncengine.Diff(s.base, s.local)),
 			conflicts: s.conflicts,
 		}
 	}
-	return local, c.remoteStatusCmd(scan)
+	return local, c.remoteStatusCmd(seq, scan)
 }
 
-func (c *tuiCtx) remoteStatusCmd(scan func() (tuiStatusScan, error)) tea.Cmd {
+func (c *tuiCtx) remoteStatusCmd(seq int, scan func() (tuiStatusScan, error)) tea.Cmd {
 	ctx := *c
 	return func() tea.Msg {
 		st, err := folderstate.LoadState(ctx.root)
 		if err != nil {
-			return tuiRemoteMsg{err: err, note: "cannot read .aqt/state.json — " + err.Error()}
+			return tuiRemoteMsg{seq: seq, err: fmt.Errorf("cannot read folder state: %w", err)}
 		}
+		msg := tuiRemoteMsg{seq: seq, folder: st}
 		res, err := ctx.cl.GetResource(st.ID)
 		if err != nil {
-			return tuiRemoteMsg{err: err, note: tuiRemoteErrNote(err)}
+			msg.err = err
+			return msg
 		}
-		switch {
-		case res.Version < st.RemoteVersion:
-			return tuiRemoteMsg{stale: true, note: fmt.Sprintf("server reports an older version (%d < %d) — restored from backup?", res.Version, st.RemoteVersion)}
-		case res.Version == st.RemoteVersion:
-			return tuiRemoteMsg{note: "up to date with the server"}
+		msg.version = res.Version
+		msg.state = remoteFreshness(st, res.Version)
+		switch msg.state {
+		case incomingRollback, incomingCurrent:
+			return msg
 		}
-		if s, err := scan(); err == nil {
-			if inc, err := incomingFiles(ctx.cl, res, s.base, s.local.Ignored, ctx.mk); err == nil {
-				note := fmt.Sprintf("incoming: %d change(s) to pull", inc.total())
-				if inc.total() == 0 {
-					// A version-only delta (a policy change, a key rotation bump) or
-					// one touching only ignored paths has nothing to pull; "0
-					// change(s) to pull" reads as drift.
-					note = "up to date with the server (no changes to pull)"
-				}
-				return tuiRemoteMsg{incoming: inc, fileLevel: true, note: note}
-			}
+		s, err := scan()
+		base, local := s.base, s.local
+		var remote syncengine.Manifest
+		if err == nil {
+			remote, err = remoteManifest(ctx.cl, res, ctx.mk, base)
 		}
-		return tuiRemoteMsg{note: fmt.Sprintf("server is ahead by %d version(s)", res.Version-st.RemoteVersion)}
+		if err != nil {
+			msg.err = fmt.Errorf("cannot compare incoming changes: %w", err)
+			return msg
+		}
+		msg.incoming = incomingChanges(base, remote, local.Ignored)
+		msg.state = incomingFileState(msg.incoming)
+		if msg.state == incomingAhead {
+			// Two edits to the same file may have converged. Only the planner
+			// can distinguish that from an actual conflict.
+			plan, planErr := (syncengine.SyncPolicy{}).Plan(ctx.root, local, &base, remote)
+			msg.conflicts, msg.err = plan.Conflicts, planErr
+		}
+		return msg
 	}
 }
 
@@ -206,9 +237,11 @@ func (c *tuiCtx) remoteStatusCmd(scan func() (tuiStatusScan, error)) tea.Cmd {
 func tuiRemoteErrNote(err error) string {
 	switch {
 	case errors.Is(err, client.ErrNotFound):
-		return "remote resource is gone (deleted on the server?)"
+		return "resource not found"
+	case errors.Is(err, client.ErrUnauthorized):
+		return "login required"
 	case isNetworkError(err):
-		return "server unreachable — showing local changes only"
+		return "offline"
 	default:
 		return "server check failed"
 	}
@@ -224,22 +257,22 @@ func (c *tuiCtx) resourcesCmd() tea.Cmd {
 
 // snapshotsCmd lists snapshots — scoped to the tracked folder's resource when
 // inside one, account-wide otherwise.
-func (c *tuiCtx) snapshotsCmd() tea.Cmd {
+func (c *tuiCtx) snapshotsCmd(seq int) tea.Cmd {
 	ctx := *c
 	return func() tea.Msg {
 		resourceID := ""
 		if ctx.root != "" {
 			st, err := folderstate.LoadState(ctx.root)
 			if err != nil {
-				return tuiSnapshotsMsg{err: err}
+				return tuiSnapshotsMsg{seq: seq, err: err}
 			}
 			resourceID = st.ID
 		}
 		snaps, err := ctx.cl.ListSnapshots(resourceID)
 		if err != nil {
-			return tuiSnapshotsMsg{err: err}
+			return tuiSnapshotsMsg{seq: seq, err: err}
 		}
-		return tuiSnapshotsMsg{rows: snapshotRows(snaps, ctx.mk)}
+		return tuiSnapshotsMsg{seq: seq, rows: snapshotRows(snaps, ctx.mk)}
 	}
 }
 

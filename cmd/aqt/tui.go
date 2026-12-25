@@ -69,16 +69,14 @@ func (app *application) runTUI(dir string, explicitDir bool) error {
 
 	// Outside a tracked folder the TUI still opens account-wide; the folder
 	// panels explain. But a directory the user named explicitly must resolve.
-	folderID := ""
+	var state folderstate.State
 	root, rerr := trackedRoot(dir)
 	if rerr != nil && explicitDir {
 		return fmt.Errorf("%s is not (inside) a tracked folder: %w", dir, rerr)
 	}
 	if rerr == nil {
 		ctx.root = root
-		if st, serr := folderstate.LoadState(root); serr == nil {
-			folderID = st.ID
-		}
+		state, _ = folderstate.LoadState(root)
 	}
 
 	// Kernel file events keep the files panel live while the user edits in
@@ -86,14 +84,15 @@ func (app *application) runTUI(dir string, explicitDir bool) error {
 	// fs) the panel still refreshes on focus, action, and `r`.
 	var fsEvents <-chan struct{}
 	if ctx.root != "" {
-		if w, werr := syncengine.WatchTree(ctx.root); werr == nil {
+		if w, werr := syncengine.WatchTreeWithState(ctx.root, folderstate.StatePath(ctx.root)); werr == nil {
 			defer func() { _ = w.Close() }()
 			fsEvents = w.Events()
 		}
 	}
 
+	m := newTUIModel(ctx, state, fsEvents)
 	_, err = tea.NewProgram(
-		newTUIModel(ctx, folderID, fsEvents),
+		m,
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 	).Run()

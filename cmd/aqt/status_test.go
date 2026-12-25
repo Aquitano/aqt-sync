@@ -132,11 +132,58 @@ func TestStatusAfterPushOnly(t *testing.T) {
 	h.sync(origin)
 	h.clone(h.folderID(origin), replica)
 
+	sess, err := app.openSyncSession(replica, syncOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Wipe()
+	ctx := tuiCtx{app: app, root: replica, cl: sess.cl, mk: sess.mk}
+	defer ctx.mk.Wipe()
+	check := func() tuiRemoteMsg {
+		t.Helper()
+		_, remote := ctx.statusCmds(0, nil)
+		msg := remote().(tuiRemoteMsg)
+		if msg.err != nil {
+			t.Fatal(msg.err)
+		}
+		return msg
+	}
+	h.syncOpts(replica, syncOptions{dryRun: true})
+	before := check()
+	if before.folder.LastFullSync != 0 {
+		t.Fatal("a preview recorded a successful sync")
+	}
+	h.syncOpts(replica, syncOptions{pushOnly: true})
+	if msg := check(); msg.folder.BaseVersion != before.version || msg.folder.LastFullSync != 0 {
+		t.Fatal("an unchanged push lost the confirmed base or recorded a two-way sync")
+	}
 	writeTree(t, origin, "incoming.md", "on server")
 	h.sync(origin)
 	h.syncOpts(replica, syncOptions{pushOnly: true})
+	local, _ := ctx.statusCmds(1, &before.folder)
+	if _, changed := local().(tuiFolderChangedMsg); !changed {
+		t.Fatal("a local refresh reused the server check from before a push-only sync")
+	}
+	if msg := check(); msg.state != incomingAhead || msg.incoming.total() != 1 || msg.folder.LastFullSync != 0 {
+		t.Fatalf("push-only hid the outstanding download or recorded a full sync: %+v", msg)
+	}
 	if out := captureStdout(t, func() { app.mustStatus(t, replica) }); !strings.Contains(out, "incoming.md") {
 		t.Fatalf("CLI status lost the pending download: %s", out)
+	}
+	h.sync(replica)
+	if msg := check(); msg.state != incomingCurrent || msg.folder.LastFullSync == 0 {
+		t.Fatalf("missing successful two-way sync: %+v", msg)
+	}
+
+	writeTree(t, origin, "incoming.md", "updated remotely")
+	h.sync(origin)
+	writeTree(t, replica, "incoming.md", "changed locally")
+	if msg := check(); !equalStrings(msg.conflicts, []string{"incoming.md"}) {
+		t.Fatalf("expected the planner to flag a conflict, got %v", msg.conflicts)
+	}
+	writeTree(t, replica, "incoming.md", "updated remotely")
+	if msg := check(); len(msg.conflicts) > 0 {
+		t.Fatalf("identical edits reported as conflicts: %v", msg.conflicts)
 	}
 }
 

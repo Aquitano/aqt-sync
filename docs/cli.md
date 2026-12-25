@@ -206,6 +206,17 @@ Every `diff` mode is read-only: nothing is uploaded, nothing lands in the workin
 tree, and neither `.aqt/base.json` nor the recorded remote version is touched, so a
 comparison can never change what a later `sync` decides to do.
 
+## Terminal dashboard
+
+In the Files panel of `aqt tui`, press `p` to run `aqt sync --dry-run`. The
+plan opens in the command log. Press `@` to return to the details or `s` to
+run a two-way sync. Sync checks both sides again before applying changes.
+
+The last sync time comes from the most recent successful two-way sync on this
+device. It stays unknown until the client records one. Press `r` in Files or
+Status to check the folder again. A snapshot or checkpoint saves the server
+version. Sync local edits first to include them.
+
 ## Line diffs
 
 `aqt diff [path...] [dir]` writes standard three-context unified diffs to stdout and
