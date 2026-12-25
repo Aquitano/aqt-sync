@@ -6,12 +6,6 @@ All notable changes to this project are documented in this file.
 
 ### Breaking Changes
 
-- **No more default server.** A client with no profile and no `--server` used
-  `http://localhost:8080`, so a forgotten flag on a new machine talked to whatever
-  else listened there and failed after the passphrase with `error: not found`.
-  Without a server, `signup` and `login` now ask for one on a terminal and refuse
-  otherwise. `AQT_SERVER` sets one for machines and scripts without a profile;
-  set it to `http://localhost:8080` for the old development default.
 - **Grants are signed, which raises the client capability to 6.** Every grant now
   carries the owner's Ed25519 signature over the resource, both account handles, and
   a commitment to the content key it wraps. The client checks it before naming a
@@ -45,7 +39,6 @@ All notable changes to this project are documented in this file.
   never synced a newer state cannot tell, and single files and
   Git remotes are not covered; the [threat model](docs/threat-model.md#still-open)
   lists both.
-
 - **A hostile server could have a rotated key re-wrapped to any pinned contact.**
   `aqt unshare` and a revoke re-wrapped the new content key for every grantee the
   server listed that matched a local pin, so the server could list a contact on a
@@ -93,6 +86,32 @@ All notable changes to this project are documented in this file.
   pins stored with capitals are read that way. An email outside ASCII, which can
   imitate a pinned address with a letter from another script, is shown quoted with
   those characters escaped wherever a person reads it, with a warning.
+
+## [v0.12.0] - 2026-12-25
+
+This release fixes several ways a sync could lose files, adds recovery keys for
+forgotten passphrases, and makes unchanged syncs faster. Upgrade the server first, then
+the clients: starting the new server applies migration 23, and v0.11.0 cannot be run on
+that database again, so back up the data directory before. The client capability stays
+at 5, so v0.11.0 clients keep working in between. The update manifest, signature, and
+trust roots are unchanged.
+
+If the server is behind a reverse proxy, set `AQT_TRUSTED_PROXIES`, or all clients keep
+sharing one rate limit ([deploy.md](docs/deploy.md#3-reverse-proxy)).
+
+### Breaking Changes
+
+- **No more default server.** A client with no profile and no `--server` used
+  `http://localhost:8080`, so a forgotten flag on a new machine talked to whatever
+  else listened there and failed after the passphrase with `error: not found`.
+  Without a server, `signup` and `login` now ask for one on a terminal and refuse
+  otherwise. `AQT_SERVER` sets one for machines and scripts without a profile;
+  set it to `http://localhost:8080` for the old development default.
+
+### Security
+
+- The release is built with Go 1.26.12, which fixes four denial-of-service and
+  connection-reuse bugs in the standard library that `aqt` or `aqt-server` can reach.
 
 ### Added
 
@@ -180,8 +199,8 @@ All notable changes to this project are documented in this file.
   and re-sharing each resource by hand. Now a share on a terminal shows the pinned and
   current fingerprints and asks before re-pinning. Without a terminal it refuses with
   both fingerprints. `aqt contacts pin <email> --fingerprint <fp>` replaces the old pin
-  without asking. Either way, every earlier grant you signed against the placeholder
-  is re-sent to the real account and the placeholder's rows are removed. Pins made with
+  without asking. Either way, every earlier grant made against the placeholder is
+  re-sent to the real account and the placeholder's rows are removed. Pins made with
   `--fingerprint` are now recorded as verified, and a mismatch against a verified pin
   is still refused.
 - **`aqt-server admin accounts disable` applies from the next request.** The
@@ -285,8 +304,8 @@ All notable changes to this project are documented in this file.
 - **`aqt shares` names senders you have not pinned.** `GET /v1/shares` now carries
   the grantor account's email and identity key. The client shows them as an
   unverified claim, `a@example.com? (unverified, SHA256:…)`, because signup does not
-  verify emails. A share from a pinned sender is named after the pin when the pinned
-  key signed it, marked `verified` when the pin was made against a fingerprint. `--json` rows gain `claimedEmail`, `claimedFingerprint`, and
+  verify emails. Pinned senders read as before, marked `verified` when the pin was made
+  against a fingerprint. `--json` rows gain `claimedEmail`, `claimedFingerprint`, and
   `attribution`. Each row now ends with the exact `aqt pull` or `aqt clone` command
   that fetches it. Sharing shows your account email to the accounts you share with.
 - **`aqt login` and `aqt status` mention new incoming shares** on stderr until
