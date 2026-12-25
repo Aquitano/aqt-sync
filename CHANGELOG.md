@@ -15,6 +15,11 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **`aqt tui` previews a sync.** Press `p` in Files to list what the next sync would
+  do. Status also shows incoming changes, conflicts, the last full sync, and whether a
+  snapshot covers the current server version.
+- **`git clone aqt://<id>`** opens a Git remote by its id without listing the account.
+
 - **A forgotten passphrase is no longer the end of an account.** Signup now shows a
   random recovery key once (`--no-recovery-key` skips it), and `aqt passphrase
   recovery-key` makes one for an existing account. `aqt login --recovery-key` uses it
