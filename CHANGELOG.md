@@ -2,7 +2,17 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [v0.12.0] - 2026-12-25
+
+This release fixes several ways a sync could lose files, adds recovery keys for
+forgotten passphrases, and makes unchanged syncs faster. Upgrade the server first, then
+the clients: starting the new server applies migration 23, and v0.11.0 cannot be run on
+that database again, so back up the data directory before. The client capability stays
+at 5, so v0.11.0 clients keep working in between. The update manifest, signature, and
+trust roots are unchanged.
+
+If the server is behind a reverse proxy, set `AQT_TRUSTED_PROXIES`, or all clients keep
+sharing one rate limit ([deploy.md](docs/deploy.md#3-reverse-proxy)).
 
 ### Breaking Changes
 
@@ -12,6 +22,11 @@ All notable changes to this project are documented in this file.
   Without a server, `signup` and `login` now ask for one on a terminal and refuse
   otherwise. `AQT_SERVER` sets one for machines and scripts without a profile;
   set it to `http://localhost:8080` for the old development default.
+
+### Security
+
+- The release is built with Go 1.26.12, which fixes four denial-of-service and
+  connection-reuse bugs in the standard library that `aqt` or `aqt-server` can reach.
 
 ### Added
 
