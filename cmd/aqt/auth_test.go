@@ -15,6 +15,7 @@ import (
 
 	"github.com/aquitano/aqt-sync/internal/client"
 	"github.com/aquitano/aqt-sync/internal/server"
+	"github.com/aquitano/aqt-sync/internal/storetest"
 )
 
 // Everything signup can learn without the user is checked before the passphrase
@@ -22,7 +23,7 @@ import (
 // verifier would already have crossed the wire in the clear.
 func TestSignupRefusesBeforeAskingForAPassphrase(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	store, err := server.OpenStore(t.TempDir())
+	store, err := server.OpenStore(storetest.Dir(t, server.OpenStore))
 	if err != nil {
 		t.Fatal(err)
 	}

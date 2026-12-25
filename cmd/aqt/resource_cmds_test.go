@@ -219,7 +219,7 @@ func TestResolveTrackedResourcePath(t *testing.T) {
 	if !ok {
 		t.Fatal("expected cached master key")
 	}
-	t.Chdir(root)
+	chdir(t, root)
 	if _, ok, err := trackedResourceID("remote-name"); ok || err != nil {
 		t.Fatalf("bare name treated as tracked path: ok=%v err=%v", ok, err)
 	}

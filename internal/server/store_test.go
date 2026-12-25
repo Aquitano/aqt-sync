@@ -14,6 +14,7 @@ import (
 	"github.com/aquitano/aqt-sync/internal/api"
 	"github.com/aquitano/aqt-sync/internal/crypto"
 	"github.com/aquitano/aqt-sync/internal/cryptotest"
+	"github.com/aquitano/aqt-sync/internal/storetest"
 )
 
 // forceGC sweeps ignoring the age guard (cutoff in the future), so a test does
@@ -22,7 +23,7 @@ const forceGC = -time.Hour
 
 func newStore(tb testing.TB) *Store {
 	tb.Helper()
-	s, err := OpenStore(tb.TempDir())
+	s, err := OpenStore(storetest.Dir(tb, OpenStore))
 	if err != nil {
 		tb.Fatalf("open store: %v", err)
 	}
