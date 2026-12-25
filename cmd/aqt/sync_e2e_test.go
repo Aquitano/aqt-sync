@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -103,6 +104,146 @@ func TestSyncE2E(t *testing.T) {
 		t.Fatalf("force conflict resolution did not win: %q", got)
 	}
 	assertTreeEqual(t, origin, replica)
+}
+
+func TestSyncDirectionalDryRun(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := t.TempDir(), t.TempDir()
+	h.init(origin)
+	writeTree(t, origin, "old/file", "moved")
+	writeTree(t, origin, "removed-here", "here")
+	writeTree(t, origin, "removed-there", "there")
+	h.sync(origin)
+	h.clone(h.folderID(origin), replica)
+
+	renameOnDisk(t, origin, "old", "new")
+	removeTree(t, origin, "removed-there")
+	writeTree(t, origin, "remote/file", "from origin")
+	h.sync(origin)
+	removeTree(t, replica, "removed-here")
+	writeTree(t, replica, "local/file", "from replica")
+
+	preview := func(opts syncOptions, want []planLine) {
+		t.Helper()
+		opts.dryRun = true
+		app.json = true
+		out := captureStdout(t, func() { h.syncOpts(replica, opts) })
+		app.json = false
+		var got []planLine
+		if err := json.Unmarshal([]byte(out), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got == nil || !slices.Equal(got, want) {
+			t.Fatalf("plan = %+v, want %+v", got, want)
+		}
+	}
+	push, pull := syncOptions{pushOnly: true}, syncOptions{pullOnly: true}
+	outgoing := []planLine{
+		{Action: "upload", Path: "local/file"},
+		{Action: "delete-remote", Path: "removed-here"},
+		{Action: "upload", Path: "local", Dir: true},
+	}
+	preview(push, outgoing)
+	preview(pull, []planLine{
+		{Action: "rename", Direction: "pull", From: "old", To: "new", Dir: true},
+		{Action: "download", Path: "remote/file"},
+		{Action: "delete-local", Path: "removed-there"},
+		{Action: "download", Path: "remote", Dir: true},
+	})
+	h.syncOpts(replica, pull)
+	assertAbsent(t, replica, "old")
+	assertAbsent(t, replica, "removed-there")
+	if readTree(t, replica, "new/file") != "moved" || readTree(t, replica, "remote/file") != "from origin" {
+		t.Fatal("pull did not apply the previewed changes")
+	}
+	preview(pull, nil)
+	out := captureStdout(t, func() { h.syncOpts(replica, syncOptions{pullOnly: true, dryRun: true}) })
+	if strings.TrimSpace(out) != "no changes in this direction (3 skipped)" {
+		t.Fatalf("pull preview with pending local changes: %q", out)
+	}
+
+	writeTree(t, origin, "later", "still incoming")
+	h.sync(origin)
+	preview(push, outgoing)
+	h.syncOpts(replica, push)
+	assertAbsent(t, replica, "later")
+	preview(pull, []planLine{{Action: "download", Path: "later"}})
+	h.syncOpts(replica, pull)
+	h.sync(origin)
+	assertTreeEqual(t, origin, replica)
+}
+
+// A pull-only sync that finds the same new file on both sides only hashes it. The mode
+// change after it must still push the content, also from a base an older release saved
+// without any.
+func TestSyncModeChangeAfterPullOnlyKeepsContent(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := t.TempDir(), t.TempDir()
+	h.init(origin)
+	h.sync(origin)
+	h.clone(h.folderID(origin), replica)
+	writeTree(t, origin, "same.md", "identical on both")
+	h.sync(origin)
+	writeTree(t, replica, "same.md", "identical on both")
+	h.syncOpts(replica, syncOptions{pullOnly: true})
+
+	chmodAndSync := func(mode os.FileMode) {
+		t.Helper()
+		if err := os.Chmod(filepath.Join(replica, "same.md"), mode); err != nil {
+			t.Fatal(err)
+		}
+		h.sync(replica)
+		h.sync(origin)
+		if got := readTree(t, origin, "same.md"); got != "identical on both" {
+			t.Fatalf("after chmod %o the other device holds %q", mode, got)
+		}
+	}
+	base, err := folderstate.LoadBase(replica, app.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(base.ByPath()["same.md"].Inline) == 0 {
+		t.Fatal("pull-only recorded the file without its content")
+	}
+	chmodAndSync(0o755)
+
+	if base, err = folderstate.LoadBase(replica, app.profile); err != nil {
+		t.Fatal(err)
+	}
+	for i := range base.Entries {
+		base.Entries[i].Inline, base.Entries[i].InlineAlg = nil, ""
+	}
+	base.ReconciledRoot = nil
+	if err := folderstate.SaveBase(replica, app.profile, base); err != nil {
+		t.Fatal(err)
+	}
+	chmodAndSync(0o700)
+}
+
+func TestSyncForcePreviewShowsDiscardedEdit(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	origin, replica := t.TempDir(), t.TempDir()
+	h.init(origin)
+	writeTree(t, origin, "old.md", "original")
+	h.sync(origin)
+	h.clone(h.folderID(origin), replica)
+	writeTree(t, origin, "old.md", "edited on server")
+	h.sync(origin)
+	renameOnDisk(t, replica, "old.md", "new.md")
+
+	out := captureStdout(t, func() { h.syncOpts(replica, syncOptions{force: true, dryRun: true}) })
+	if !strings.Contains(out, "delete-remote old.md") || !strings.Contains(out, "new.md") {
+		t.Fatalf("the preview hid the deletion of the edited file:\n%s", out)
+	}
+	h.syncOpts(replica, syncOptions{force: true})
+	h.sync(origin)
+	assertAbsent(t, origin, "old.md")
+	if got := readTree(t, origin, "new.md"); got != "original" {
+		t.Fatalf("forced rename kept %q", got)
+	}
 }
 
 // TestSyncConflictCopyBothModified covers --conflicts=copy on a two-sided edit: the
@@ -780,11 +921,21 @@ func TestSyncDedupHoldsOnResync(t *testing.T) {
 		t.Fatal("first sync of a chunked file should have uploaded at least one pack")
 	}
 
-	// A second sync with nothing changed must upload no new packs.
+	before := readTree(t, origin, ".aqt/base.json")
 	h.sync(origin)
 	if got := h.countPacks(); got != afterFirst {
 		t.Fatalf("no-op re-sync changed pack count: %d -> %d (dedup did not hold)", afterFirst, got)
 	}
+	if readTree(t, origin, ".aqt/base.json") != before {
+		t.Fatal("no-op sync rewrote the sealed base")
+	}
+
+	touched := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(filepath.Join(origin, "notes.txt"), touched, touched); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(origin)
+	app.assertScanReadsNothing(t, origin)
 
 	// A fresh clone reconstructs the chunked file exactly, fetching from packs.
 	replica := t.TempDir()
@@ -793,6 +944,34 @@ func TestSyncDedupHoldsOnResync(t *testing.T) {
 		t.Fatal("clone did not reconstruct the chunked file from packs")
 	}
 	assertTreeEqual(t, origin, replica)
+}
+
+// Two matching additions plan no transfer, but must enter the base so a later
+// remote deletion stays pending across a push-only commit and then lands.
+func TestSyncPushOnlyKeepsRemoteDeletionPending(t *testing.T) {
+	app := &application{ctx: context.Background()}
+	h := app.newE2E(t)
+	a, b := t.TempDir(), t.TempDir()
+	h.init(a)
+	h.sync(a)
+	h.clone(h.folderID(a), b)
+	for _, root := range []string{a, b} {
+		writeTree(t, root, "notes/same.md", "same")
+		h.sync(root)
+	}
+	removeTree(t, a, "notes/same.md")
+	removeTree(t, a, "notes")
+	h.sync(a)
+
+	writeTree(t, b, "mine.md", "local")
+	h.syncOpts(b, syncOptions{pushOnly: true})
+	if got := readTree(t, b, "notes/same.md"); got != "same" {
+		t.Fatalf("push-only changed the local copy to %q", got)
+	}
+	h.sync(b)
+	assertAbsent(t, b, "notes")
+	h.sync(a)
+	assertTreeEqual(t, a, b)
 }
 
 // TestSyncRefusesMissingBase checks that a sync with no base must refuse rather
