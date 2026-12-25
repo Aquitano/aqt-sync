@@ -95,6 +95,7 @@ type shareListRow struct {
 	Public   bool     `json:"public"`
 	Policy   string   `json:"policy,omitempty"` // human summary of the link lifecycle
 	Grantees []string `json:"grantees,omitempty"`
+	Unsigned []string `json:"unsigned,omitempty"` // the grantees whose grant this account did not sign for the current key
 }
 
 func (app *application) runShareList(ref string) error {
@@ -171,7 +172,7 @@ func (app *application) runShareList(ref string) error {
 				label = email
 			}
 			if !crypto.VerifyGrant(self, g.Signature, ck, it.ID, prof.OwnerHandle, g.GranteeHandle) {
-				label += " (unsigned)"
+				row.Unsigned = append(row.Unsigned, label)
 				anyUnsigned = true
 			}
 			row.Grantees = append(row.Grantees, label)
@@ -200,7 +201,13 @@ func (app *application) runShareList(ref string) error {
 		}
 		grantees := "-"
 		if len(r.Grantees) > 0 {
-			grantees = strings.Join(r.Grantees, ", ")
+			labels := slices.Clone(r.Grantees)
+			for i, label := range labels {
+				if slices.Contains(r.Unsigned, label) {
+					labels[i] += " (unsigned)"
+				}
+			}
+			grantees = strings.Join(labels, ", ")
 		}
 		cells = append(cells, []string{r.Name, access, grantees, r.ID})
 	}
@@ -439,7 +446,13 @@ func (app *application) runShareRevoke(idArg, email string, yes, dryRun bool) er
 		}
 		handle = keys.Handle
 	}
-	grants, err := cl.ListGrants(id)
+	// The resource comes before its grants: the rotation is pinned to this version, so
+	// a grant another device adds in between is a conflict, not one left behind unnamed.
+	res, err := cl.GetResource(id)
+	var grants []api.GrantEntry
+	if err == nil {
+		grants, err = cl.ListGrants(id)
+	}
 	if errors.Is(err, client.ErrNotFound) {
 		return fmt.Errorf("resource %s not found", id)
 	}
@@ -448,11 +461,6 @@ func (app *application) runShareRevoke(idArg, email string, yes, dryRun bool) er
 	}
 	if !slices.ContainsFunc(grants, func(g api.GrantEntry) bool { return g.GranteeHandle == handle }) {
 		return fmt.Errorf("no grant for %s on aqt://%s", email, id)
-	}
-
-	res, err := cl.GetResource(id)
-	if err != nil {
-		return err
 	}
 	if res.WrappedKey == nil {
 		// Only a public resource can lack an owner key: the server refuses a private

@@ -231,6 +231,7 @@ ls` marks it `(unsigned)`; `aqt share <id> --with <email>` puts its grantee back
 the current key. If the response to a rotation is lost, the error says it may have
 gone through anyway: running bare `aqt unshare <id>` again is safe either way, and
 `aqt share ls <id>` marks `(unsigned)` the grants a committed rotation left behind.
+With `--json`, `grantees` holds everyone and `unsigned` repeats the marked ones.
 
 `aqt share resign` goes through every `(unsigned)` grant at once: the shares made
 before grants were signed, and the ones a rotation left behind. It lists each
