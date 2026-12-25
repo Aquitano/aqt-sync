@@ -382,7 +382,7 @@ func TestGitRemoteCompactionAndExistingClone(t *testing.T) {
 	gitRun(t, freshParent, "clone", "aqt::compact", "fresh")
 	gitRun(t, filepath.Join(freshParent, "fresh"), "fsck", "--full")
 
-	t.Chdir(preexisting)
+	chdir(t, preexisting)
 	if err := app.runRepoGC("compact", false); err != nil {
 		t.Fatalf("explicit repo gc: %v", err)
 	}
@@ -704,8 +704,12 @@ func sharedAqtBinary() (string, error) {
 		if runtime.GOOS == "windows" {
 			exe += ".exe"
 		}
-		cmd := exec.Command("go", "build", "-o", exe, ".")
-		cmd.Dir = "."
+		cmd := exec.Command("go", "build", "-C", packageDir, "-o", exe, ".")
+		// Go keeps its build cache under HOME. In the empty test HOME this would
+		// compile every dependency again.
+		if realHome != "" {
+			cmd.Env = append(os.Environ(), "HOME="+realHome)
+		}
 		if data, err := cmd.CombinedOutput(); err != nil {
 			sharedAqtErr = fmt.Errorf("build aqt: %w\n%s", err, data)
 			return

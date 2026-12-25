@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"os"
@@ -15,6 +16,13 @@ import (
 	"time"
 
 	"github.com/aquitano/aqt-sync/internal/identity"
+)
+
+// realHome and packageDir are HOME and the working directory before TestMain
+// replaces them.
+var (
+	realHome   = os.Getenv("HOME")
+	packageDir string
 )
 
 // TestMain forces the keychain off for the e2e suite so it exercises the
@@ -35,7 +43,29 @@ func TestMain(m *testing.M) {
 	_ = os.Setenv("XDG_CONFIG_HOME", filepath.Join(testRoot, ".config"))
 	_ = os.Setenv("HOME", testRoot)
 	_ = os.Setenv("AQT_NODE_CACHE_DIR", filepath.Join(testRoot, "nodecache"))
+	// The tests start in testRoot, because Go's test cache records the modification
+	// time of a directory a test changes back to. Every checkout renews that of the
+	// package directory, so its cached results would never be reused in CI.
+	// Fuzzing has to stay there: it reads and writes testdata/fuzz relative to it.
+	flag.Parse()
+	packageDir, err = os.Getwd()
+	_, noTestdata := os.Stat("testdata")
+	if err == nil && noTestdata != nil && flag.Lookup("test.fuzz").Value.String() == "" {
+		err = os.Chdir(testRoot)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "enter isolated test root: %v\n", err)
+		os.Exit(1)
+	}
+	// Shuffling from here instead of with -shuffle keeps the package's result
+	// cacheable. An explicit -shuffle, off or a seed to replay, still wins.
+	explicit := false
+	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "test.shuffle" })
+	if !explicit {
+		_ = flag.Set("test.shuffle", "on")
+	}
 	code := m.Run()
+	_ = os.Chdir(packageDir) // Windows cannot delete the working directory
 	_ = os.RemoveAll(testRoot)
 	if sharedAqtDir != "" {
 		_ = os.RemoveAll(sharedAqtDir)
@@ -50,6 +80,20 @@ func isolateConfigEnv(t *testing.T, base string) {
 	t.Setenv("AppData", base)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, ".config"))
 	t.Setenv("HOME", base)
+}
+
+// chdir is t.Chdir without opening the old directory, which would put its whole
+// listing into the test cache key. Unlike t.Chdir it does not refuse t.Parallel.
+func chdir(t *testing.T, dir string) {
+	t.Helper()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(old) })
 }
 
 func TestAccountLifecycleCommandsAreExplicit(t *testing.T) {

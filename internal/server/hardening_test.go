@@ -18,13 +18,14 @@ import (
 	"github.com/aquitano/aqt-sync/internal/api"
 	"github.com/aquitano/aqt-sync/internal/crypto"
 	"github.com/aquitano/aqt-sync/internal/cryptotest"
+	"github.com/aquitano/aqt-sync/internal/storetest"
 )
 
 // newHarnessCfg is newHarness with a non-default server config.
 func newHarnessCfg(t *testing.T, cfg Config) *harness {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	store, err := OpenStore(t.TempDir())
+	store, err := OpenStore(storetest.Dir(t, OpenStore))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

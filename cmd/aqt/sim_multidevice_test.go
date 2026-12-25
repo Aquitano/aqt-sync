@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/aquitano/aqt-sync/internal/server"
+	"github.com/aquitano/aqt-sync/internal/storetest"
 	textmerge "github.com/aquitano/aqt-sync/internal/syncengine/merge"
 )
 
@@ -298,7 +299,7 @@ func (s *sim) startServer() {
 		_ = os.Setenv("XDG_CONFIG_HOME", origXDG)
 	})
 
-	store, err := server.OpenStore(t.TempDir())
+	store, err := server.OpenStore(storetest.Dir(t, server.OpenStore))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
