@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	"github.com/aquitano/aqt-sync/internal/api"
 	"github.com/aquitano/aqt-sync/internal/crypto"
 	"github.com/aquitano/aqt-sync/internal/cryptotest"
+	"github.com/aquitano/aqt-sync/internal/storetest"
 )
 
 // harness wires a real store (temp dir) to the Gin router for a full HTTP cycle.
@@ -36,12 +38,20 @@ type harness struct {
 // the parallel tests would otherwise race on.
 func TestMain(m *testing.M) {
 	gin.SetMode(gin.TestMode)
+	flag.Parse()
+	// Shuffling from here instead of with -shuffle keeps the package's result
+	// cacheable. An explicit -shuffle, off or a seed to replay, still wins.
+	explicit := false
+	flag.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "test.shuffle" })
+	if !explicit {
+		_ = flag.Set("test.shuffle", "on")
+	}
 	os.Exit(m.Run())
 }
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
-	store, err := OpenStore(t.TempDir())
+	store, err := OpenStore(storetest.Dir(t, OpenStore))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}

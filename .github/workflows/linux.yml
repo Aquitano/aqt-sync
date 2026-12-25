@@ -9,14 +9,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: linux-${{ github.ref }}
-  cancel-in-progress: true
+  # Runs on main get a group of their own: in a shared one, a newer run would
+  # replace the one that waits.
+  group: linux-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    name: race test + restore drill
+  lint:
+    name: format + vet + lint
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -47,12 +49,57 @@ jobs:
           skip-save-cache: true
         env:
           GOOS: windows
+
+  test:
+    name: race test + restore drill
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      # Go's build cache also holds the test results, which is how a pull request
+      # skips packages it cannot affect. The first key part names the files Go does
+      # not track itself: change one and nothing is restored, so everything runs.
+      - name: Restore Go cache
+        id: go-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: go-test-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum', 'scripts/test.sh', '.gitattributes', '.github/workflows/**') }}-${{ github.sha }}
+          restore-keys: |
+            go-test-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum', 'scripts/test.sh', '.gitattributes', '.github/workflows/**') }}-
+      - name: Forget cached test results
+        if: github.event_name == 'push'
+        run: go clean -testcache
       - name: Build
         run: go build ./cmd/...
+      # Built once here, or each of the parallel test processes would compile the
+      # same dependencies when there is no cache.
+      - name: Build (race)
+        run: go build -race ./...
       # -race roughly triples the suite, so go test's 10m per-package default is
-      # a tighter fit here than it looks. The windows job hit exactly that wall.
+      # a tighter fit here than it looks. The temp dir is in memory because the
+      # tests otherwise spend most of their time waiting for disk flushes.
       - name: Test
-        run: go test -race -shuffle=on -timeout 20m ./...
+        run: ./scripts/test.sh -race -timeout 20m
+        env:
+          SHUFFLE: 'on'
+          TMPDIR: /dev/shm
+      # Every branch can read a cache saved on main. A pull request saves its own
+      # only when there was none to restore.
+      - name: Save Go cache
+        if: github.event_name == 'push' || steps.go-cache.outputs.cache-matched-key == ''
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cache/go-build
+            ~/go/pkg/mod
+          key: ${{ steps.go-cache.outputs.cache-primary-key }}
       - uses: actions/setup-node@v7
         with:
           node-version: 24
