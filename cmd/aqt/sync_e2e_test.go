@@ -32,6 +32,7 @@ import (
 	"github.com/aquitano/aqt-sync/internal/folderstate"
 	"github.com/aquitano/aqt-sync/internal/identity"
 	"github.com/aquitano/aqt-sync/internal/server"
+	"github.com/aquitano/aqt-sync/internal/storetest"
 )
 
 // TestSyncE2E drives the real CLI orchestration (runInit/runSync/runClone)
@@ -951,7 +952,7 @@ func (app *application) newE2E(t *testing.T) *e2eHarness {
 	home := t.TempDir()
 	isolateConfigEnv(t, home)
 
-	dataDir := t.TempDir()
+	dataDir := storetest.Dir(t, server.OpenStore)
 	store, err := server.OpenStore(dataDir)
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -974,7 +975,7 @@ func (app *application) newE2EWithProxy(t *testing.T, intercept func(w http.Resp
 	home := t.TempDir()
 	isolateConfigEnv(t, home)
 
-	dataDir := t.TempDir()
+	dataDir := storetest.Dir(t, server.OpenStore)
 	store, err := server.OpenStore(dataDir)
 	if err != nil {
 		t.Fatalf("open store: %v", err)

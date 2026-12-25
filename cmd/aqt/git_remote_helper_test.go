@@ -183,7 +183,7 @@ func TestPresentObjectsAndRemoteReaches(t *testing.T) {
 	gitRun(t, repo, "checkout", "--orphan", "unrelated")
 	write("unrelated")
 	unrelated := gitOutput(t, repo, "rev-parse", "HEAD")
-	t.Chdir(repo)
+	chdir(t, repo)
 
 	absent := strings.Repeat("0", len(second))
 	present, err := presentObjects([]string{first, second, tagObject, unrelated, absent, "not-an-oid"})
