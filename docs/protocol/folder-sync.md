@@ -391,7 +391,9 @@ If the recorded profile itself starts talking to a different server — a migrat
 a restore under a new URL — the folder follows the profile, because the account key
 and not the URL is the identity, and records the move.
 
-`remoteVersion` guards against a server rollback. The optional `baseVersion`
+`remoteVersion` guards against a server rollback, and so do `remoteSeq` and
+`remoteRoot`, the sealed counter and root hash that `openRemote` checks. The
+optional `baseVersion`
 records which server version the base represents. A one-way sync can confirm
 that version when nothing was skipped. A partial apply or paths carried over
 from the base can leave it unknown.

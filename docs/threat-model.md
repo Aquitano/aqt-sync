@@ -526,7 +526,9 @@ you from":
   roll a device back to a state older than what it has seen. The counter is all a
   device has to go on. One that has been offline since before a change can be kept
   on the old state, and two devices can be shown different histories for as long as
-  the server never lets either see the other's writes. A single file fetched with
+  the server never lets either see the other's writes. A folder last written by a
+  release without the counter has none until its next write, and until then the
+  server can replay its older states. A single file fetched with
   `aqt pull`, a share, and a Git remote keep no counter at all: the server can serve
   any state their owner once wrote. Closing this needs a signed, hash-chained log of
   each resource's states that every device checks the next one against.

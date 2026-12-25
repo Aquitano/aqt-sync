@@ -144,6 +144,8 @@ func TestSyncRefusesServerRollback(t *testing.T) {
 	backup := h.snapshotServerData()
 	writeTree(t, origin, "newer.txt", "written after the backup")
 	h.sync(origin)
+	replica := t.TempDir()
+	h.clone(h.folderID(origin), replica)
 
 	h.restoreServer(backup)
 
@@ -161,7 +163,13 @@ func TestSyncRefusesServerRollback(t *testing.T) {
 		t.Fatalf("accepted rollback deleted a newer local file: %q", got)
 	}
 
+	writeTree(t, origin, "later.txt", "written after the restore")
 	h.syncOpts(origin, syncOptions{acceptRollback: true, force: true})
+	// The replacement has the version and the counter the replica already synced, so
+	// only the root hash tells it that this is a different history.
+	if err := app.runSync(replica, syncOptions{}); !errors.Is(err, errRollback) {
+		t.Fatalf("replica sync after the restore = %v, want errRollback", err)
+	}
 	h.sync(origin) // the forced push re-pinned the version; plain syncs work again
 	if got := readTree(t, origin, "keep.txt"); got != "v1" {
 		t.Fatalf("keep.txt corrupted: %q", got)

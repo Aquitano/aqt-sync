@@ -150,8 +150,8 @@ var (
 var errRollback = errors.New("refusing to apply a server rollback")
 
 func replayErr(remote, seen int) error {
-	return fmt.Errorf("%w: the server sent a folder state sealed as write %d, but this machine already synced write %d, "+
-		"and the version number it reports does not show that. The server is replaying an old state; syncing would treat "+
+	return fmt.Errorf("%w: the server's folder state (write %d) does not follow the one this machine last synced (write %d). "+
+		"The server was restored from a backup or is replaying an old state; syncing would treat "+
 		"it as remote changes and could revert or delete newer local files. Only if you know why (a restore you made "+
 		"yourself), re-run with --accept-rollback to reconcile from scratch (one-sided differences become conflicts to review)",
 		errRollback, remote, seen)

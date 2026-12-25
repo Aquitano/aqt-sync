@@ -25,7 +25,8 @@ All notable changes to this project are documented in this file.
   root-key rotation names every outgoing grant, and the server answers `409` to one
   that misses a grant; running it again lists them afresh.
 - **Folder roots carry a write counter, which raises the client capability to 7.**
-  The first sync from this release marks the folder `min_client: 7`, so every device
+  The first sync from this release that changes something on the server marks the
+  folder `min_client: 7`, so every device
   that syncs it, and anyone reading it through a share or a link, needs this release
   too; an older client is answered `426`. Upgrade every device of a folder together.
 
@@ -38,7 +39,8 @@ All notable changes to this project are documented in this file.
   sync now seals a write counter into the root, and a device refuses a root whose
   counter is below the last one it synced, or equal to it over a different tree.
   `--accept-rollback` still reconciles from scratch when the rollback is your own.
-  A device that has never synced a newer state cannot tell, and single files and
+  A folder has no counter until its first write from this release. A device that has
+  never synced a newer state cannot tell, and single files and
   Git remotes are not covered; the [threat model](docs/threat-model.md#still-open)
   lists both.
 
