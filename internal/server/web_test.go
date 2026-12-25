@@ -4,8 +4,6 @@ package server
 
 import (
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -95,7 +93,7 @@ func TestShareViewServesDecryptorPage(t *testing.T) {
 // need — so a capability bump that forgets share.js fails here.
 func TestShareScriptDeclaresCurrentCapability(t *testing.T) {
 	t.Parallel()
-	script, err := os.ReadFile(filepath.Join("webassets", "share.js"))
+	script, err := webAssets.ReadFile("webassets/share.js")
 	if err != nil {
 		t.Fatalf("read share.js: %v", err)
 	}

@@ -7,11 +7,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/aquitano/aqt-sync/internal/storetest"
 )
 
 func TestCreateChallengeSweepsExpired(t *testing.T) {
 	t.Parallel()
-	s, err := OpenStore(t.TempDir())
+	s, err := OpenStore(storetest.Dir(t, OpenStore))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
