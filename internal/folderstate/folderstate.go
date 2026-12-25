@@ -176,6 +176,7 @@ func decodeBase(b []byte, profile string, m *syncengine.Manifest) error {
 	if err != nil {
 		return err
 	}
+	m.LegacyBase = true
 	return json.Unmarshal(plain, m)
 }
 

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,27 +40,54 @@ func (app *application) uploadTreeObjects(cl *client.Client, conv crypto.Converg
 // nodes in one round-trip and range-fetching their packs grouped. The inverse of
 // uploadTreeObjects.
 func openRemoteTree(cl *client.Client, blob crypto.SealedBlob, ck crypto.ContentKey, resourceID string) (syncengine.Manifest, error) {
-	root, err := syncengine.OpenTreeRoot(blob, ck, resourceID)
-	if err != nil {
-		return syncengine.Manifest{}, err
-	}
-	return syncengine.OpenTreeBatched(root, newBatchNodeFetcher(cl, nil))
+	return openRemoteTreeReusingBase(cl, blob, ck, resourceID, nil)
 }
 
-// openRemoteTreeReusingBase is openRemoteTree seeded with the base tree's node
-// ciphertexts (baseCT, sealed once by the caller and reused across retries). It serves
-// any node the remote shares with the base from those bytes instead of the server:
-// directory nodes are content-addressed, so a shared id is byte-identical, an unchanged
-// subtree is reconstructed without a single fetch, and only nodes on a spine that
-// changed since the base hit the network. The result is identical to openRemoteTree —
-// OpenNode re-verifies every node against its address either way — so a stale base can
-// only affect which nodes are fetched, never correctness.
-func openRemoteTreeReusingBase(cl *client.Client, blob crypto.SealedBlob, ck crypto.ContentKey, resourceID string, baseCT map[string][]byte) (syncengine.Manifest, error) {
+type baseTree struct {
+	manifest syncengine.Manifest
+	conv     *crypto.ConvergenceKey
+	nodes    map[string][]byte
+}
+
+func sameChunk(a, b crypto.Chunk) bool {
+	return a.ID == b.ID && a.Len == b.Len && a.Alg == b.Alg && bytes.Equal(a.Key, b.Key)
+}
+
+func sameTreeRoot(a, b *crypto.Chunk) bool {
+	return a != nil && b != nil && sameChunk(*a, *b)
+}
+
+// The resource version can advance without integrating its tree, e.g. on a
+// push-only sync. Authenticate the root on every attempt and match the whole
+// descriptor, including the key and decoding parameters that OpenNode checks.
+func openRemoteTreeReusingBase(cl *client.Client, blob crypto.SealedBlob, ck crypto.ContentKey, resourceID string, base *baseTree) (syncengine.Manifest, error) {
 	root, err := syncengine.OpenTreeRoot(blob, ck, resourceID)
 	if err != nil {
 		return syncengine.Manifest{}, err
 	}
-	return syncengine.OpenTreeBatched(root, newBatchNodeFetcher(cl, baseCT))
+	var nodes map[string][]byte
+	if base != nil {
+		m := base.manifest
+		if sameTreeRoot(m.ReconciledRoot, &root.Root) {
+			m.Version = root.Version
+			return m, nil
+		}
+		// On a changed tree, seal once across retries to serve shared subtrees
+		// locally. OpenTreeBatched verifies each node from either source.
+		if base.nodes == nil {
+			base.nodes, err = syncengine.SealTreeCiphertexts(m, *base.conv, openSealMemo())
+			if err != nil {
+				return syncengine.Manifest{}, err
+			}
+		}
+		nodes = base.nodes
+	}
+	m, err := syncengine.OpenTreeBatched(root, newBatchNodeFetcher(cl, nodes))
+	if err != nil {
+		return syncengine.Manifest{}, err
+	}
+	m.ReconciledRoot = &root.Root
+	return m, nil
 }
 
 // newBatchNodeFetcher returns a level-batch fetch for directory-node objects: it
@@ -94,29 +122,34 @@ func newBatchNodeFetcher(cl *client.Client, seed map[string][]byte) func([]strin
 	})
 }
 
+type folderCommit struct {
+	api.PutResourceResponse
+	root crypto.Chunk
+}
+
 // createFolder registers a new folder resource. The create seals unbound — the id
 // does not exist yet — and bindCreated immediately re-seals root and metadata under
 // the id the server assigned, which is the form every read expects.
-func (app *application) createFolder(cl *client.Client, conv crypto.ConvergenceKey, m syncengine.Manifest, ck crypto.ContentKey, mk crypto.MasterKey, dir string) (api.PutResourceResponse, error) {
+func (app *application) createFolder(cl *client.Client, conv crypto.ConvergenceKey, m syncengine.Manifest, ck crypto.ContentKey, mk crypto.MasterKey, dir string) (folderCommit, error) {
 	root, _, err := app.uploadTreeObjects(cl, conv, m)
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	blob, err := syncengine.SealTreeRoot(root, ck, "")
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	metaJSON, err := json.Marshal(api.Metadata{Name: filepath.Base(dir), Kind: api.KindFolder, Tree: true})
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	metaBlob, err := crypto.SealBound(metaJSON, ck, crypto.AADMeta, "")
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	wrapped, err := crypto.WrapKey(ck, [crypto.KeySize]byte(mk))
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	req := api.PutResourceRequest{
 		Visibility: api.Private, Blob: blob, EncryptedMeta: metaBlob,
@@ -126,11 +159,12 @@ func (app *application) createFolder(cl *client.Client, conv crypto.ConvergenceK
 	}
 	resp, err := cl.PutResource(req)
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
-	return bindCreated(cl, req, resp, ck, metaJSON, func(id string) (crypto.SealedBlob, error) {
+	resp, err = bindCreated(cl, req, resp, ck, metaJSON, func(id string) (crypto.SealedBlob, error) {
 		return syncengine.SealTreeRoot(root, ck, id)
 	})
+	return folderCommit{resp, root.Root}, err
 }
 
 // gcRearmThreshold is how long a push may run before the pre-PUT chunk re-check
@@ -175,22 +209,22 @@ func rearmUploadedChunks(check func([]string) ([]string, error), ids []string, s
 // refs would otherwise cap folder size at the wire header. A public resource, and
 // a private one carrying grants this device did not know about (the server
 // refuses the refs-less write), send the full set as its readers' fetch scope.
-func (app *application) putFolderUpdate(cl *client.Client, conv crypto.ConvergenceKey, id string, vis api.Visibility, m syncengine.Manifest, meta crypto.SealedBlob, ck crypto.ContentKey, mk crypto.MasterKey, expectedVersion int) (api.PutResourceResponse, error) {
+func (app *application) putFolderUpdate(cl *client.Client, conv crypto.ConvergenceKey, id string, vis api.Visibility, m syncengine.Manifest, meta crypto.SealedBlob, ck crypto.ContentKey, mk crypto.MasterKey, expectedVersion int) (folderCommit, error) {
 	root, refs, err := app.uploadTreeObjects(cl, conv, m)
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	blob, err := syncengine.SealTreeRoot(root, ck, id)
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	metaBlob, err := verifiedMetaBound(meta, ck, id)
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	wrapped, err := crypto.WrapKey(ck, [crypto.KeySize]byte(mk))
 	if err != nil {
-		return api.PutResourceResponse{}, err
+		return folderCommit{}, err
 	}
 	req := api.PutResourceRequest{
 		ID: id, Visibility: vis, Blob: blob, EncryptedMeta: metaBlob,
@@ -199,11 +233,11 @@ func (app *application) putFolderUpdate(cl *client.Client, conv crypto.Convergen
 	}
 	if vis == api.Private {
 		req.ChunkRefs = nil
-		resp, err := cl.PutResource(req)
-		if !errors.Is(err, client.ErrSharedNeedsRefs) {
-			return resp, err
-		}
-		req.ChunkRefs = refs
 	}
-	return cl.PutResource(req)
+	resp, err := cl.PutResource(req)
+	if vis == api.Private && errors.Is(err, client.ErrSharedNeedsRefs) {
+		req.ChunkRefs = refs
+		resp, err = cl.PutResource(req)
+	}
+	return folderCommit{resp, root.Root}, err
 }

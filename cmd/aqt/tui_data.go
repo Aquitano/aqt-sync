@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -132,47 +133,42 @@ func (c *tuiCtx) unlockCmd(passphrase string) tea.Cmd {
 	}
 }
 
-func (c *tuiCtx) localStatusCmd() tea.Cmd {
-	app := c.app
-
-	root := c.root
-	return func() tea.Msg {
-		base, err := folderstate.LoadBase(root, app.profile)
-		if err != nil {
-			return tuiLocalMsg{err: err}
-		}
-		local, err := syncengine.ScanReusing(root, &base, false)
-		if err != nil {
-			return tuiLocalMsg{err: err}
-		}
-		conflicts, err := tuiConflictCopies(root)
-		if err != nil {
-			return tuiLocalMsg{err: err}
-		}
-		return tuiLocalMsg{changes: newChangeSet(syncengine.Diff(base, local)), conflicts: conflicts}
-	}
+type tuiStatusScan struct {
+	base, local syncengine.Manifest
+	conflicts   []string
 }
 
-// tuiConflictCopies lists the conflict-copy files `sync --conflicts=copy` wrote:
-// they are ordinary tracked content, so they surface until the user resolves and
-// deletes them.
-func tuiConflictCopies(root string) ([]string, error) {
-	paths, err := syncengine.ListPaths(root)
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, p := range paths {
-		if strings.Contains(p, ".conflict-") {
-			out = append(out, p)
+// Each refresh shares one lazy scan. Local results never wait for the server,
+// and a remote-only refresh needs the scan only when the server is ahead.
+func (c *tuiCtx) statusCmds() (local, remote tea.Cmd) {
+	root, profile := c.root, c.app.profile
+	scan := sync.OnceValues(func() (tuiStatusScan, error) {
+		base, err := folderstate.LoadBase(root, profile)
+		if err != nil {
+			return tuiStatusScan{}, err
+		}
+		s := tuiStatusScan{base: base}
+		s.local, err = syncengine.ScanReusingWithPaths(root, &base, false, func(path string) {
+			if strings.Contains(path, ".conflict-") {
+				s.conflicts = append(s.conflicts, path)
+			}
+		})
+		return s, err
+	})
+	local = func() tea.Msg {
+		s, err := scan()
+		if err != nil {
+			return tuiLocalMsg{err: err}
+		}
+		return tuiLocalMsg{
+			changes:   newChangeSet(syncengine.Diff(s.base, s.local)),
+			conflicts: s.conflicts,
 		}
 	}
-	return out, nil
+	return local, c.remoteStatusCmd(scan)
 }
 
-func (c *tuiCtx) remoteStatusCmd() tea.Cmd {
-	app := c.app
-
+func (c *tuiCtx) remoteStatusCmd(scan func() (tuiStatusScan, error)) tea.Cmd {
 	ctx := *c
 	return func() tea.Msg {
 		st, err := folderstate.LoadState(ctx.root)
@@ -189,25 +185,16 @@ func (c *tuiCtx) remoteStatusCmd() tea.Cmd {
 		case res.Version == st.RemoteVersion:
 			return tuiRemoteMsg{note: "up to date with the server"}
 		}
-		// Server is ahead: try the entry-level breakdown. The scan finds the paths this
-		// device ignores, which the breakdown leaves out as status does.
-		{
-			base, err := folderstate.LoadBase(ctx.root, app.profile)
-			var local syncengine.Manifest
-			if err == nil {
-				local, err = syncengine.ScanReusing(ctx.root, &base, false)
-			}
-			if err == nil {
-				if inc, ierr := incomingFiles(ctx.cl, res, base, local.Ignored, ctx.mk); ierr == nil {
-					note := fmt.Sprintf("incoming: %d change(s) to pull", inc.total())
-					if inc.total() == 0 {
-						// A version-only delta (a policy change, a key rotation bump) or
-						// one touching only ignored paths has nothing to pull; "0
-						// change(s) to pull" reads as drift.
-						note = "up to date with the server (no changes to pull)"
-					}
-					return tuiRemoteMsg{incoming: inc, fileLevel: true, note: note}
+		if s, err := scan(); err == nil {
+			if inc, err := incomingFiles(ctx.cl, res, s.base, s.local.Ignored, ctx.mk); err == nil {
+				note := fmt.Sprintf("incoming: %d change(s) to pull", inc.total())
+				if inc.total() == 0 {
+					// A version-only delta (a policy change, a key rotation bump) or
+					// one touching only ignored paths has nothing to pull; "0
+					// change(s) to pull" reads as drift.
+					note = "up to date with the server (no changes to pull)"
 				}
+				return tuiRemoteMsg{incoming: inc, fileLevel: true, note: note}
 			}
 		}
 		return tuiRemoteMsg{note: fmt.Sprintf("server is ahead by %d version(s)", res.Version-st.RemoteVersion)}

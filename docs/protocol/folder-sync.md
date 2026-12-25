@@ -99,11 +99,15 @@ Directories are first-class. Empty directories round-trip and directory modes
 propagate. The format is a clean break (`tree` metadata flag, v2); older folders are
 not read.
 
-**The reconcile's remote read is lazy.** Because directory nodes are
-content-addressed, the last-synced base tree is sealed in memory and any node the
-remote shares with it is served from those bytes. An unchanged subtree is
-reconstructed without a fetch, and only the nodes on a spine that changed since the
-base hit the network — a no-op sync does zero node round-trips. The level-batched
+**Sync authenticates the remote root on every attempt.** When the local base
+describes the entire remote tree, the client stores the root inside the sealed
+base. A matching root lets the next sync reuse those entries directly. The
+resource version alone cannot prove a match. A push-only sync can observe a
+remote edit and leave it pending. If the entries and local mtimes are unchanged,
+the client can advance the rollback guard without rewriting the base.
+
+When the root changes, the client seals the base tree in memory and serves any
+shared nodes from those bytes. Only changed nodes need a fetch. The level-batched
 fetch shares one pack source (object locations, spans, and a byte-bounded LRU) across
 the whole walk, so a pack carrying nodes from several levels is range-fetched once,
 and a node landing inside an already-fetched span is served from memory.

@@ -45,12 +45,17 @@ type DirEntry struct {
 	Mode uint32 `json:"mode"`
 }
 
-// Manifest is the sealed description of a tracked folder. It is stored as the
-// folder resource's blob, so the server only ever holds its ciphertext.
+// Manifest is the flat description of a tracked folder. The server stores its
+// encrypted directory nodes. The local base also records this device's mtimes.
 type Manifest struct {
 	Version int        `json:"version"`
 	Entries []Entry    `json:"entries"`
 	Dirs    []DirEntry `json:"dirs,omitempty"`
+	// ReconciledRoot lives inside the sealed local base only when the entries
+	// describe this entire remote tree, apart from this device's mtimes.
+	ReconciledRoot *crypto.Chunk `json:"reconciledRoot,omitempty"`
+	// LegacyBase requests an upgrade of the sealed JSON envelope on the next sync.
+	LegacyBase bool `json:"-"`
 	// Skipped names the tracked paths a scan could not read. It is diagnostics for
 	// the caller to report, not part of the folder's description, so it never rides
 	// in the sealed blob or the on-disk base — the entries of an unreadable path are

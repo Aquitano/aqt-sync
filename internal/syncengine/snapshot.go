@@ -246,6 +246,12 @@ func Scan(dir string) (Manifest, error) {
 // entry (with the new mtime/mode) so content refs survive. rehash forces the
 // content hash for the rare edit that preserves size, mode, and mtime.
 func ScanReusing(dir string, base *Manifest, rehash bool) (Manifest, error) {
+	return ScanReusingWithPaths(dir, base, rehash, nil)
+}
+
+// ScanReusingWithPaths reports the files and symlinks the walk actually saw,
+// excluding entries carried over from the base under ignored or unreadable paths.
+func ScanReusingWithPaths(dir string, base *Manifest, rehash bool, onPath func(string)) (Manifest, error) {
 	var reuse map[string]Entry
 	var reuseDirs map[string]DirEntry
 	if base != nil {
@@ -256,6 +262,9 @@ func ScanReusing(dir string, base *Manifest, rehash bool) (Manifest, error) {
 	var skips skipList
 	rules := newIgnoreRules(dir)
 	err := walkFiles(dir, rules, &skips, func(n fileNode) error {
+		if onPath != nil {
+			onPath(n.rel)
+		}
 		e := metaEntry(n)
 		if !n.symlink {
 			prev, inBase := reuse[n.rel]

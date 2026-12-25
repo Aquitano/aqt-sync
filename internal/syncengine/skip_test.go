@@ -117,9 +117,15 @@ func TestScanKeepsUnreadableDirSubtree(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) }) // or TempDir cleanup cannot remove it
 
-	got, err := ScanReusing(dir, &base, false)
+	var seen []string
+	got, err := ScanReusingWithPaths(dir, &base, false, func(path string) {
+		seen = append(seen, path)
+	})
 	if err != nil {
 		t.Fatalf("an unreadable directory must not fail the scan: %v", err)
+	}
+	if len(seen) != 1 || seen[0] != "top.txt" {
+		t.Fatalf("walk saw %v, want just top.txt", seen)
 	}
 	if len(got.Skipped) != 1 || got.Skipped[0].Path != "locked" {
 		t.Fatalf("skipped = %v, want just locked", got.Skipped)

@@ -326,18 +326,6 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 		return err
 	}
 
-	// Seal the base tree's node ciphertexts once, up front, and reuse them across every
-	// reconcile attempt. This is the base-serving map the reuse read consults so an
-	// unchanged remote subtree costs no fetch; sealing it here (rather than inside the
-	// retry closure) stops a conflict retry from re-sealing the whole DAG each pass.
-	var baseCT map[string][]byte
-	if baseExists {
-		baseCT, err = syncengine.SealTreeCiphertexts(base, conv, openSealMemo())
-		if err != nil {
-			return err
-		}
-	}
-
 	// Stamp every conflict-copy from this sync with one host and one wall-clock time,
 	// so copies made in the same run share a suffix and a retry does not re-time them.
 	var copyHost string
@@ -347,6 +335,7 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 		copyMemo = conflictCopyMemo{}
 	}
 	syncStart := time.Now()
+	tree := baseTree{manifest: base, conv: &conv}
 
 	// reconcile runs one pass against the current remote. It returns
 	// client.ErrConflict if another sync committed first; the loop below then
@@ -357,21 +346,12 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 			return err
 		}
 		defer rs.ck.Wipe()
-		planBase := base
-		if !rs.trustBase {
-			planBase = syncengine.Manifest{}
-		}
-		// Read the remote tree. With a base, reuse it: any directory node whose id the
-		// base tree already contains is byte-identical (nodes are content-addressed), so
-		// it is served from memory and only the nodes on a changed spine are fetched — an
-		// unchanged remote does zero node round-trips. Without a base (reconcile mode,
-		// or an accepted rollback) there is nothing to reuse, so fall back to the full walk.
-		var remote syncengine.Manifest
+		var planBase syncengine.Manifest
+		var reuse *baseTree
 		if rs.trustBase {
-			remote, err = openRemoteTreeReusingBase(cl, rs.res.Blob, rs.ck, sess.st.ID, baseCT)
-		} else {
-			remote, err = openRemoteTree(cl, rs.res.Blob, rs.ck, sess.st.ID)
+			planBase, reuse = base, &tree
 		}
+		remote, err := openRemoteTreeReusingBase(cl, rs.res.Blob, rs.ck, sess.st.ID, reuse)
 		if errors.Is(err, client.ErrNotFound) {
 			// We read the root of the version this attempt fetched, but a concurrent sync superseded it
 			// and GC reaped its now-unreferenced tree objects before we fetched them.
@@ -384,6 +364,18 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 		}
 		if err := refuseWindowsNames(remote.Entries, remote.Dirs); err != nil {
 			return err
+		}
+		// Only exact agreement on all three sides makes the plan and the
+		// base update redundant. A metadata-only version bump still moves the pin.
+		if !opts.dryRun && !planBase.LegacyBase && sameTreeRoot(planBase.ReconciledRoot, remote.ReconciledRoot) && sameBaseEntries(planBase, local) {
+			if syncengine.CaseInsensitiveDir(root) {
+				if err := refuseCaseCollisions(remote.Entries, remote.Dirs); err != nil {
+					return err
+				}
+			}
+			folderstate.RecordRemoteVersion(root, rs.res.Version)
+			app.summarize(nil, nil, nil, []string{})
+			return nil
 		}
 		// With no trusted base, reconcile from scratch: one-sided differences are
 		// ambiguous and become conflicts to review rather than silent adds/deletes.
@@ -415,7 +407,7 @@ func (app *application) runSync(dir string, opts syncOptions) error {
 		}
 		return app.applySync(applyCtx{
 			root: root, cl: cl, opts: opts,
-			base: planBase, local: local, remote: remote,
+			base: planBase, trustBase: rs.trustBase, local: local, remote: remote,
 			conv: conv, ck: rs.ck, mk: sess.mk, meta: rs.res.EncryptedMeta,
 			visibility: rs.res.Visibility, version: rs.res.Version, id: sess.st.ID,
 			mode: mode, host: copyHost, now: syncStart, pushStart: pushStart, copyMemo: copyMemo, selector: selector,

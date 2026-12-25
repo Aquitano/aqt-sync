@@ -230,16 +230,12 @@ func withoutPaths(m syncengine.Manifest, paths map[string]bool) syncengine.Manif
 // node ciphertexts when a base is present (an unchanged subtree then costs no fetch)
 // and falling back to a full walk when there is nothing to reuse.
 func readRemoteManifest(cl *client.Client, res api.GetResourceResponse, ck crypto.ContentKey, base syncengine.Manifest, mk crypto.MasterKey) (syncengine.Manifest, error) {
-	if len(base.Entries) == 0 && len(base.Dirs) == 0 {
+	if base.ReconciledRoot == nil && len(base.Entries) == 0 && len(base.Dirs) == 0 {
 		return openRemoteTree(cl, res.Blob, ck, res.ID)
 	}
 	conv := crypto.DeriveConvergenceKey(mk)
 	defer conv.Wipe()
-	baseCT, err := syncengine.SealTreeCiphertexts(base, conv, openSealMemo())
-	if err != nil {
-		return syncengine.Manifest{}, err
-	}
-	return openRemoteTreeReusingBase(cl, res.Blob, ck, res.ID, baseCT)
+	return openRemoteTreeReusingBase(cl, res.Blob, ck, res.ID, &baseTree{manifest: base, conv: &conv})
 }
 
 // printIncoming lists incoming changes indented under the "incoming:" summary, so
