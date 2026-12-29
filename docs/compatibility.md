@@ -33,26 +33,25 @@ appears under `v0.3.0` in the changelog, which was never tagged, and shipped in 
 recorded as such in the changelog. Capability 3 therefore first reached clients in
 v0.4.1.
 
-`api.ClientCapability` is `6` today, and every request the deployment makes carries it.
-Capability 5 gates the grant surface rather than a resource: signup and every route
-that hands out or accepts an enc key or a grant wrap answer `426` below it, so a
-capability-4 client is told to upgrade instead of rejecting an X-Wing key as a bad
-binding or failing to open a wrap. An account that signed up before capability 5 is
-moved onto X-Wing by its next `aqt login`; until then key lookups serve it as a decoy,
-like an account with no key. Capability 6 gates the routes that write or hand out a
-grant: a grant write, the owner's grant listing, `GET /v1/shares`, a grantee's
-resource read, and root-key rotation. A capability-5 client would write a grant no
-recipient accepts, or list and re-wrap grants without checking who signed them.
-Grants stored before capability 6 carry no signature; no client opens or re-wraps
-one, and its owner signs it again by sharing it again. Capability 7 is declared by
-every folder write: an older client can read a sequenced root, but it would write
-one back without the counter, and every newer device has to treat that as a
-rollback, so the server keeps it out instead. Capability 4 is what the Git-remote
-format needs: `aqt repo create` declares
+`api.ClientCapability` is `7` today, and every request the deployment makes carries it.
+Capability 5 gates the grant surface rather than a resource: signup and every route that
+hands out or accepts an enc key or a grant wrap answer `426` below it, so a capability-4
+client is told to upgrade instead of rejecting an X-Wing key as a bad binding or failing
+to open a wrap. An account that signed up before capability 5 is moved onto X-Wing by
+its next `aqt login`; until then key lookups serve it as a decoy, like an account with
+no key. Capability 6 gates the routes that write or hand out a grant: a grant write, the
+owner's grant listing, `GET /v1/shares`, a grantee's resource read, and root-key
+rotation. A capability-5 client would write a grant no recipient accepts, or list and
+re-wrap grants without checking who signed them. Grants stored before capability 6 carry
+no signature; no client opens or re-wraps one, and its owner signs it again by sharing
+it again. Capability 7 is declared by every folder create and every sync that writes: an
+older client can read a sequenced root, but it would write one back without the counter,
+and every newer device has to treat that as a rollback, so the server keeps it out
+instead. Capability 4 is what the Git-remote format needs: `aqt repo create` declares
 `minClient: 4`, so a client below it receives `426 Upgrade Required` before the server
 serves or overwrites a root it cannot interpret. Capability 3 is a historical rung —
-`rotate-root` used to gate on it, but the only clients that reach the route are
-capability 5. The number stays as a record of when rotation landed.
+`rotate-root` used to gate on it, but the route now requires capability 6. The number
+stays as a record of when rotation landed.
 
 One server-behavior break rides outside the capability ladder because it changes no
 sealed format:
@@ -84,26 +83,29 @@ upgrade with it. That is the whole policy, and the capability ladder is built fo
 - **Nothing beyond that is promised.** There is no LTS line and no backport of fixes
   to old tags. Fixes ship on `main` and in the next release.
 
-Three clean breaks have happened so far, each recorded in `CHANGELOG.md` at its
+Four clean breaks have happened so far, each recorded in `CHANGELOG.md` at its
 release: tree v2 (first-class directories and subtree dedup — folders written before
 it are not read at all), the v2 AAD id binding (a folder synced by an id-binding
-client no longer opens on a client from before it), and the removal of the
+client no longer opens on a client from before it), the removal of the
 unbound-AAD read fallback (every resource is sealed bound to its id, so anything
-sealed before that has to be re-pushed).
+sealed before that has to be re-pushed), and signed grants (a grant made before them
+opens for nobody until its owner shares it again).
 
-Negotiation is one-directional: a client announces its capability in a header and no
-route reports back what the server supports, so every server-side feature that is not
-a sealed format needs its own
-[enforcement echo](#public-link-lifecycle-no-capability-bump) to probe for. There is
-no discovery endpoint; the echo is the supported probe.
+Negotiation is one-directional: a client announces its capability in a header, and the
+server decides. `GET /v1/info` reports the server's own capability, but signup and login
+only use it to warn that the server is newer than the client. It is one number for the
+sealed formats and lists no features, so every server-side feature that is not a sealed
+format still needs its own
+[enforcement echo](#public-link-lifecycle-no-capability-bump) to probe for.
 
 ## Negotiation flow
 
 - Every client request carries `X-Aqt-Capability: <n>` (`api.CapabilityHeader`),
   set to `api.ClientCapability`.
 - A write (`POST`/`PUT /v1/resources`) declares `minClient`: the lowest capability
-  that can read the formats it seals. The sealing sites set it — folder writes,
-  one-shot `push` and key rotation declare `2`; Git-remote roots declare `4`. Nothing
+  that can read the formats it seals. The sealing sites set it: folder
+  writes declare `7`, Git-remote roots declare `4`, and one-shot `push` declares `2`. A
+  key rotation keeps the resource's stored value, and declares at least `2`. Nothing
   declares `1`: a create seals unbound only because the id does not exist until the
   server answers, and it re-seals root and metadata id-bound as the resource's second
   write before anything can read it. The server stores it per resource. A snapshot
@@ -223,8 +225,10 @@ can still land a wrap of the retired root if it races `rotate-root`.
 ## Rollout rules
 
 - **Upgrade the server first, then every client, in one pass.** Migrations are
-  forward-only and a new client may declare a `min_client` the running server does not
-  yet understand. The gap between the two is an upgrade in progress: keep it short.
+  forward-only, and an older server ignores request fields it does not know: a v0.12.0
+  server stores a signed grant without its signature. Its share page also announces the
+  older capability, so it is refused a resource written in a newer format. The gap
+  between the two is an upgrade in progress: keep it short.
 - **A new capability `N` is only safe to *write* once every reading device runs a
   client with capability ≥ `N`.** The server enforces this: a write in the new format
   declares `min_client = N`, and any device below `N` reading it gets `426` instead of
@@ -236,7 +240,9 @@ can still land a wrap of the retired root if it races `rotate-root`.
 When a new write format lands that older releases cannot read:
 
 1. Add the new constant to `internal/api/caps.go` and set
-   `ClientCapability` to it.
+   `ClientCapability` to it. Set `CLIENT_CAPABILITY` in
+   `internal/server/webassets/share.js` to the same number, or the share page is refused
+   its own links; `web_test.go` fails when the two differ.
 2. At each sealing site that writes the new format, declare
    `MinClient: api.Capability<New>` on the `PutResourceRequest`. `rg 'MinClient:'
    cmd/aqt` finds them; today the `PutResourceRequest` sites are
@@ -246,8 +252,10 @@ When a new write format lands that older releases cannot read:
 3. Add a `### Breaking Changes` / `### Changed` note to `CHANGELOG.md` and extend the
    capability table above.
 
-No server change is needed to gate the new boundary — the `min_client` mechanism is
-format-agnostic; it only compares integers.
+No server route changes to gate the new boundary: the `min_client` mechanism is
+format-agnostic; it only compares integers. A capability that gates routes instead of a
+resource format, as 5 and 6 do, adds `requireCapability` to those routes in
+`internal/server/server.go`.
 
 
 ## Resource wire protocol v1
