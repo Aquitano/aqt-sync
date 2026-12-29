@@ -4,88 +4,142 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+This release signs grants, and a device now refuses a synced folder that a hostile server
+rolled back to an older state than the device has seen.
+
+**Back up the server's data directory, upgrade the server, then upgrade every client in
+one pass.** The new server applies migration 24 on first start, and v0.12.0 cannot run on
+that database again. The update manifest, signature, and trust roots are unchanged.
+
+The client capability goes from 5 to 7. Once the server is upgraded, a v0.12.0 client:
+
+- **gets `426` for anything that involves a grant**: sharing with an account, listing or
+  opening shares it received, `aqt share ls` when a resource has a grant,
+  `aqt unshare --with`, and root-key rotation.
+- **syncs a folder until an upgraded client creates or writes it.** From then on it gets
+  `426` for that folder and for links to it.
+- **keeps working with single files, links to them, and Git remotes.**
+
+Shares between accounts made before this release stop opening until their owner shares
+them again.
+
 ### Breaking Changes
 
-- **Grants are signed, which raises the client capability to 6.** Every grant now
-  carries the owner's Ed25519 signature over the resource, both account handles, and
-  a commitment to the content key it wraps. The client checks it before naming a
-  sender, opening a share, or re-wrapping a rotated key. Grant writes, both grant
-  listings, reads through a grant, and root-key rotation answer `426` below
-  capability 6. Upgrade the server first (migration 24 adds the column), then every
-  client. Grants made before this release carry no signature: recipients see them as
-  `unsigned` and cannot open them, and a rotation never re-wraps them. `aqt share ls`
-  marks them `(unsigned)` and `--json` names them in `unsigned`; `aqt share <id> --with
-  <email>` signs each one again, and
-  `aqt share resign` lists all of them and shares them again after you confirm. A
-  root-key rotation names every outgoing grant, and the server answers `409` to one
-  that misses a grant; running it again lists them afresh. An account that has not run
-  `aqt login` since v0.11.0 has to do so once before anyone new can open its shares.
-- **Folder roots carry a write counter, which raises the client capability to 7.**
-  The first sync from this release that changes something on the server marks the
-  folder `min_client: 7`, so every device
-  that syncs it, and anyone reading it through a share or a link, needs this release
-  too; an older client is answered `426`. Upgrade every device of a folder together.
+- **Grants are signed, which raises the client capability to 6.** Grant writes, both grant
+  listings (behind `aqt share ls`, `aqt unshare`, and `aqt shares`), reads through a
+  grant, and root-key rotation answer `426` below capability 6. Grants made before this
+  release carry no signature: recipients see them as `unsigned` and cannot open them, and
+  a key rotation never re-wraps them. Their owner has to share them again.
+- **Folder roots carry a write counter, which raises the client capability to 7.** A
+  folder is marked `min_client: 7` when a client from this release creates it or first
+  syncs a change to the server. From then on an older client is answered `426` for that
+  folder, for its shares and links, and for snapshots taken after the mark. No client
+  lowers the mark again. Links opened in a browser keep working, because the share page is
+  upgraded with the server.
+- **Opening a share from a sender you have not pinned needs a decision.** `aqt pull`,
+  `cat`, `clone`, and `info` ask on a terminal. A script has to pass `--pin-owner` with
+  the fingerprint of the sender's identity key, or pin the sender beforehand with
+  `aqt contacts pin <email> --fingerprint <fingerprint>`. These commands take no `-y`.
+- **`aqt unshare <id> --with <email>` always rotates the key.** On a public resource it
+  now also makes the resource private and kills its links. On a folder that cannot rotate
+  yet it fails and changes nothing until `aqt sync` re-seals the folder. The one exception
+  is a public resource stored without an owner key, whose key cannot be rotated.
+- **`aqt shares --json` can report `attribution` as `unsigned`.**
+
+### Upgrading
+
+1. **Back up the data directory, then upgrade the server.** It has to go first: a v0.12.0
+   server accepts a new client's grant but silently drops the signature, so the share
+   never opens, and its share page cannot open a folder marked `min_client: 7`.
+2. **Upgrade every client, then restart the watch agents.** Once an upgraded device writes
+   to a folder, a device still on v0.12.0 gets `426` for it. Its pending changes stay on
+   disk and sync once it is upgraded. To keep every device syncing meanwhile, do not sync
+   from an upgraded one until the last is done. `aqt update` leaves a running agent on the
+   old binary and lists its folder; run `aqt agent stop` and `aqt agent start` there. An
+   agent left on the old binary logs one `sync failed` line, and then keeps failing
+   without another.
+3. **Run `aqt login` once, with the upgraded client, on any account that has not logged in
+   since v0.11.0.** Until it does, only people who already pinned that account can open its
+   shares, and step 4 cannot share with it.
+4. **Share your older grants again.** `aqt share ls` marks them `(unsigned)`, and `--json`
+   names them in `unsigned`. `aqt share resign` lists all of them and shares them again
+   after you confirm. Read the list first, because the server chooses what is on it. The
+   command needs a terminal and covers only grantees pinned on that device; it names the
+   others. `aqt share <id> --with <email>` signs a single grant again.
+5. **Add `--pin-owner` to scripts** that read shares from senders you have not pinned.
 
 ### Security
 
-- **A hostile server could roll a synced folder back and have every device delete
-  its newer files.** The rollback guard compared the resource version, which is the
-  server's own number: storing an old encrypted folder root again under a higher
-  version passed it, and the sync applied that old state as remote changes. Each
-  sync now seals a write counter into the root, and a device refuses a root whose
-  counter is below the last one it synced, or equal to it over a different tree.
+- **A hostile server could roll a synced folder back and have every device delete its
+  newer files.** The rollback guard compared the resource version, which is the server's
+  own number: storing an old encrypted folder root again under a higher version passed it,
+  and the sync applied that old state as remote changes.
+
+  Each sync that writes now seals a write counter into the root. A device refuses a root
+  whose counter is below the last one it synced, or equal to it over a different tree.
   `--accept-rollback` still reconciles from scratch when the rollback is your own.
-  A folder has no counter until its first write from this release. A device that has
-  never synced a newer state cannot tell, and single files and
-  Git remotes are not covered; the [threat model](docs/threat-model.md#still-open)
-  lists both.
+
+  A folder has no counter until its first write from this release, so until then the
+  server can still replay its older states. A device that has never synced a newer state
+  cannot tell, and single files and Git remotes are not covered. The
+  [threat model](docs/threat-model.md#still-open) lists these limits.
+
 - **A hostile server could have a rotated key re-wrapped to any pinned contact.**
-  `aqt unshare` and a revoke re-wrapped the new content key for every grantee the
-  server listed that matched a local pin, so the server could list a contact on a
-  resource that was never shared with them, and they received its key. Pin repair
-  trusted the same listings to decide which resources to re-send. Both now follow
-  only grants this account signed over the key being replaced, and repair lists the
-  resources it re-sends. A contact is not pinned when the server reports for it an
-  account handle another pin already holds. A revoke that left the key alone, on a public resource or a
-  folder awaiting a re-sync, kept the revoked grant valid for that key, so the `aqt
-  unshare` it recommended next re-wrapped to the revoked account. A revoke now always
-  rotates: on a public resource that also makes it private and kills its links, and a
-  folder that cannot rotate yet refuses the revoke until `aqt sync` re-seals it. A
-  revoke on a private resource the server reports without an owner key is refused too,
-  instead of deleting the grant without rotating. Every rotation lists the grantees it
-  re-wraps and the grants it leaves before asking, and afterwards names each grant it
-  could not re-wrap. `aqt unshare --dry-run` prints that list, and whether the
-  resource goes private, without changing anything, and `aqt tui` shows it before it
-  asks to revoke a grant or make a resource private; its revoke dialog used to say
-  nothing about a public resource going private. No later rotation repairs one of
-  those; `aqt share <id> --with <email>` does. The device that revoked a grant also
-  records it locally and never re-wraps for it again, so a server that serves the
-  resource's key from before the revoke cannot revive the grant through that device;
-  sharing with the grantee again from it clears the record. The owner's other devices
-  still trust the server to serve the current key.
-- **A hostile server could forge a verified share.** Grant wraps use HPKE base mode,
-  which authenticates no sender, and `aqt shares` took the sender from the owner
-  handle the server reported. Anyone holding the recipient's public enc key could wrap
-  a key of their choosing, so the server could list its own file as
-  `from <contact> (SHA256:…, verified)`. A share is now named after a pin only when
-  the pinned key signed it, and `pull`, `clone` and `info` refuse a grant without a
-  valid signature. They also print the sender the way `aqt shares` does, and open a
-  share signed by the key the server reports for an owner you have not pinned only
-  once you pin that owner: on a terminal after seeing the claimed email, handle, and
-  fingerprint, or with `--pin-owner <fingerprint>` naming that owner's identity key.
-  Before, the server could answer a pull of a verified contact's share with one of its
-  own under the same id, and it opened without a word. A script that reads from a
-  sender it has not pinned now needs `--pin-owner`, or a pin made beforehand with `aqt
-  contacts pin`; `-y` is not accepted there, since it would pin whatever key the server
-  reports. A `--pin-owner` pin is verified, since the fingerprint came from you; a pin
-  made by answering the prompt is first-use. In `aqt tui`, a clone refused for an
-  unpinned owner shows the claim and pins on first use on confirm. A verified pin to which the server attached the
-  wrong handle names nothing, for the same reason, and neither does a pinned key that
-  signed under a handle its pin does not hold. A claim on an email already pinned is
-  refused under any spelling: emails are compared lower-cased and NFKC-folded, and old
-  pins stored with capitals are read that way. An email outside ASCII, which can
-  imitate a pinned address with a letter from another script, is shown quoted with
-  those characters escaped wherever a person reads it, with a warning.
+  `aqt unshare` and a revoke re-wrapped the new content key for every grantee the server
+  listed that matched a local pin, so the server could list a contact on a resource that
+  was never shared with them, and they received its key. Pin repair trusted the same
+  listings to decide which resources to re-send.
+
+  - Both now follow only grants this account signed over the key being replaced, and
+    repair lists the resources it re-sends. A contact is not pinned when the server
+    reports for it an account handle another pin already holds.
+  - A revoke that left the key alone, on a public resource or a folder awaiting a re-sync,
+    kept the revoked grant valid for that key, so the `aqt unshare` it recommended next
+    re-wrapped to the revoked account. That is why a revoke now rotates or refuses. A
+    revoke on a private resource the server reports without an owner key is refused too,
+    instead of deleting the grant without rotating.
+  - Every content-key rotation lists the grantees it re-wraps and the grants it leaves
+    before asking, and afterwards names each grant it could not re-wrap. No later rotation
+    repairs one of those; `aqt share <id> --with <email>` does.
+  - `aqt unshare --dry-run` prints that list, and whether the resource goes private,
+    without changing anything. `aqt tui` shows it before it asks to revoke a grant or make
+    a resource private; its revoke dialog used to say nothing about a public resource
+    going private.
+  - The device that revoked a grant also records it locally and never re-wraps for it
+    again, so a server that serves the resource's key from before the revoke cannot revive
+    the grant through that device. Sharing with the grantee again from it clears the
+    record. The owner's other devices still trust the server to serve the current key.
+
+- **A hostile server could forge a verified share.** Grant wraps use HPKE base mode, which
+  authenticates no sender, and `aqt shares` took the sender from the owner handle the
+  server reported. Anyone holding the recipient's public enc key could wrap a key of their
+  choosing, so the server could list its own file as `from <contact> (SHA256:…, verified)`.
+  It could also answer a pull of a verified contact's share with one of its own under the
+  same id, and it opened without a word.
+
+  - Every grant now carries the owner's Ed25519 signature over the resource, both account
+    handles, and a commitment to the content key it wraps. The client checks it before
+    naming a sender, opening a share, or re-wrapping a rotated key.
+  - A share is named after a pin only when the pinned key signed it. `pull`, `cat`,
+    `clone`, and `info` refuse a grant without a valid signature, and print the sender the
+    way `aqt shares` does.
+  - A share signed by the key the server reports for an owner you have not pinned opens
+    only once you pin that owner. A terminal shows the claimed email, handle, and
+    fingerprint and asks; `-y` does not answer, since it would pin whatever key the server
+    reports. A pin made by answering is first-use. A `--pin-owner` pin is verified, since
+    the fingerprint came from you. In `aqt tui`, a clone refused for an unpinned owner
+    shows the claim and pins on first use on confirm.
+  - A verified pin to which the server attached the wrong handle names nothing, and
+    neither does a pinned key that signed under a handle its pin does not hold.
+  - A claim on an email already pinned is refused under any spelling: emails are compared
+    lower-cased and NFKC-folded, and old pins stored with capitals are read that way. An
+    email outside ASCII, which can imitate a pinned address with a letter from another
+    script, is shown quoted with those characters escaped wherever a person reads it, with
+    a warning.
+  - A root-key rotation signs your outgoing grants again with your new identity key.
+    Anyone who pinned the old one sees your shares as `unsigned` until they compare
+    fingerprints and pin the new one. The rotation names every outgoing grant, and the
+    server answers `409` to one that misses a grant; running it again lists them afresh.
 
 ## [v0.12.0] - 2026-12-25
 
